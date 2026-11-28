@@ -53,6 +53,8 @@ case "$*" in
   "api -X PATCH repos/acme/hub/issues/7 "*) echo '{{}}' ;;
   "issue edit 7 -R acme/hub --body-file"*) eval "last=\${{$#}}"; cp "$last" "$d/body-written" ;;
   "issue edit 7 "*) echo ok ;;
+  "api user"*) echo ana ;;
+  "issue comment 7 "*) eval "last=\${{$#}}"; cp "$last" "$d/comment-written" 2>/dev/null; echo ok ;;
   *"clearProjectV2ItemFieldValue"*) echo '{{"data":{{"clearProjectV2ItemFieldValue":{{"projectV2Item":{{"id":"x"}}}}}}}}' ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
@@ -70,13 +72,17 @@ esac
 }
 
 fn run(f: &Fx, args: &[&str]) -> (bool, String) {
+    run_as(f, "edit", args)
+}
+
+fn run_as(f: &Fx, command: &str, args: &[&str]) -> (bool, String) {
     let path = format!(
         "{}:{}",
         f.root.join("bin").display(),
         std::env::var("PATH").unwrap_or_default()
     );
     let out = Command::new(env!("CARGO_BIN_EXE_agent-mux"))
-        .args(["project", "edit"])
+        .args(["project", command])
         .args(args)
         .env("HOME", f.root.join("home"))
         .env("USERPROFILE", f.root.join("home"))
@@ -235,4 +241,86 @@ fn what_it_refuses() {
         assert!(out.contains(said), "{args:?}: {out}");
     }
     assert!(writes(&f).is_empty(), "{:?}", writes(&f));
+}
+
+#[test]
+fn decide_lists_the_findings_and_records_a_decision_as_one_comment() {
+    use agent_mux::project::critique::{self, Finding, Kind};
+    let f = fx();
+    let findings = vec![
+        Finding {
+            severity: "grave".into(),
+            anchor: Some("Backend".into()),
+            text: "A regra é invertida.".into(),
+        },
+        Finding {
+            severity: "menor".into(),
+            anchor: None,
+            text: "Um nome difere.".into(),
+        },
+    ];
+    std::fs::write(
+        f.root.join("detail.json"),
+        serde_json::json!({
+            "title": "[FEATURE] Pedidos", "body": "Texto", "url": "u",
+            "comments": [
+                {"author": {"login": "bot"}, "body": critique::render_comment(Kind::Plan, &findings, 1, 3, "m")}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // alone, it lists and writes nothing
+    let (ok, out) = run_as(&f, "decide", &["7"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("the last critique of plan.md left 2 finding(s)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("b63a4189 grave Backend: A regra é invertida."),
+        "{out}"
+    );
+    assert!(out.contains("Decide with --accept"), "{out}");
+    assert!(writes(&f).is_empty());
+
+    // a decision without --yes is a plan
+    let args = ["7", "--accept", "b63a", "--note", "sai na v2"];
+    let (ok, out) = run_as(&f, "decide", &args);
+    assert!(ok, "{out}");
+    assert!(out.contains("→ accepted as a risk"), "{out}");
+    assert!(out.contains("Nothing was written"), "{out}");
+    assert!(writes(&f).is_empty());
+
+    // --yes writes one comment, spec-wave's, and no label
+    let (ok, out) = run_as(&f, "decide", &[&args[..], &["--yes"]].concat());
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("1 accepted as a risk, 0 where the document is right"),
+        "{out}"
+    );
+    let w: Vec<String> = writes(&f)
+        .into_iter()
+        .filter(|l| !l.starts_with("api user"))
+        .collect();
+    assert_eq!(w.len(), 1, "{w:#?}");
+    assert!(w[0].starts_with("issue comment 7 "), "{w:#?}");
+    let body =
+        std::fs::read_to_string(f.root.join("comment-written")).unwrap_or_else(|_| w[0].clone());
+    assert!(
+        body.contains("spec-wave:critique-decisions kind=plan"),
+        "{body}"
+    );
+    assert!(body.contains("por @ana"), "{body}");
+    assert!(body.contains("Justificativa: sai na v2"), "{body}");
+
+    // what is refused
+    let (ok, out) = run_as(&f, "decide", &["7", "--accept", "ffff0000"]);
+    assert!(
+        !ok && out.contains("is no finding of the last critique"),
+        "{out}"
+    );
+    let (ok, out) = run_as(&f, "decide", &["7", "--kind", "nope"]);
+    assert!(!ok && out.contains("is not a critique"), "{out}");
 }

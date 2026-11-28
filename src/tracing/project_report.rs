@@ -8,7 +8,7 @@
 use super::swarm_report::{TurnReport, cost_label, span, turns};
 use crate::project::{ProjectLaunch, Snapshot};
 use crate::tracing::cli::{fmt_time, fmt_tokens};
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::Serialize;
 
 /// One session of a step.
@@ -573,12 +573,176 @@ pub fn card_line(t: &ItemTotals) -> Option<String> {
     })
 }
 
+/// A run of a step that did not finish: what stopped it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunFailure {
+    pub run: String,
+    /// `failed`, `cancelled` or `budget-exhausted`.
+    pub status: String,
+    /// The run's own reason, when it recorded one.
+    pub error: String,
+    pub ended_ns: i64,
+}
+
+/// The runs of these sessions that did not finish, newest first. One
+/// query per run: a run is named by the sessions it started.
+pub fn run_failures(
+    conn: &Connection,
+    launches: &[StepLaunch],
+) -> rusqlite::Result<Vec<RunFailure>> {
+    let mut runs: Vec<&str> = launches
+        .iter()
+        .map(|l| l.project.run.as_str())
+        .filter(|r| !r.is_empty())
+        .collect();
+    runs.sort_unstable();
+    runs.dedup();
+    let mut stmt = conn.prepare_cached(
+        "SELECT status, COALESCE(error, ''), COALESCE(ended_ns, started_ns)
+         FROM workflow_runs
+         WHERE id = ?1 AND status IN ('failed', 'cancelled', 'budget-exhausted')",
+    )?;
+    let mut out = Vec::new();
+    for run in runs {
+        let row = stmt
+            .query_row([run], |r| {
+                Ok(RunFailure {
+                    run: run.to_string(),
+                    status: r.get(0)?,
+                    error: r.get(1)?,
+                    ended_ns: r.get(2)?,
+                })
+            })
+            .optional()?;
+        out.extend(row);
+    }
+    out.sort_by(|a, b| b.ended_ns.cmp(&a.ended_ns).then(a.run.cmp(&b.run)));
+    Ok(out)
+}
+
+/// The last runs that did not finish, among those these sessions belong
+/// to, each with its item, its step and the first line of its reason.
+fn failure_lines(launches: &[StepLaunch], failures: &[RunFailure], now_ns: i64) -> Vec<String> {
+    let mine: Vec<(&RunFailure, &StepLaunch)> = failures
+        .iter()
+        .filter_map(|f| {
+            launches
+                .iter()
+                .find(|l| l.project.run == f.run)
+                .map(|l| (f, l))
+        })
+        .collect();
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![String::new(), format!("Last failures ({})", mine.len())];
+    for (f, l) in mine.iter().take(8) {
+        let reason = f.error.lines().find(|x| !x.trim().is_empty()).unwrap_or("");
+        let reason: String = reason.trim().chars().take(110).collect();
+        out.push(format!(
+            "  #{} {} · {} · {} ago · run {}",
+            l.project.item,
+            l.project.step,
+            f.status,
+            minutes((now_ns - f.ended_ns).max(0)),
+            f.run
+        ));
+        out.push(format!(
+            "      {}",
+            if reason.is_empty() {
+                "(no reason recorded)"
+            } else {
+                reason.as_str()
+            }
+        ));
+    }
+    out
+}
+
+/// What the Observability lines need besides the sessions: read once
+/// from the store, for both windows.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Extra {
+    pub failures: Vec<RunFailure>,
+    /// When each item was first seen in Ready: `(item, first_ns)`.
+    pub ready_seen: Vec<(u64, i64)>,
+}
+
+/// Reads [`Extra`] for a hub. A part that fails to read is empty.
+pub fn extra(conn: &Connection, hub: &str, launches: &[StepLaunch]) -> Extra {
+    Extra {
+        failures: run_failures(conn, launches).unwrap_or_default(),
+        ready_seen: crate::project::store::first_seen(
+            conn,
+            hub,
+            crate::project::contract::STAGE_READY,
+        ),
+    }
+}
+
+/// How long items waited in Ready before their build started: from the
+/// first read of this machine that saw the item in Ready to the first
+/// session of its `build` or `fix`. agent-mux keeps that sighting itself
+/// (GitHub has no history of the board's stage), so the time is as fine
+/// as the reads were frequent, and an item first seen after its build
+/// started is left out.
+fn ready_wait_lines(
+    launches: &[StepLaunch],
+    ready_seen: &[(u64, i64)],
+    snap: Option<&Snapshot>,
+) -> Vec<String> {
+    let mut waits: Vec<(u64, i64)> = Vec::new();
+    for (item, seen_ns) in ready_seen {
+        let first = launches
+            .iter()
+            .filter(|l| {
+                l.project.item == *item && matches!(l.project.step.as_str(), "build" | "fix")
+            })
+            .map(|l| l.started_ns)
+            .min();
+        if let Some(started) = first.filter(|s| s >= seen_ns) {
+            waits.push((*item, started - seen_ns));
+        }
+    }
+    if waits.is_empty() {
+        return Vec::new();
+    }
+    waits.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut sorted: Vec<i64> = waits.iter().map(|w| w.1).collect();
+    sorted.sort_unstable();
+    let median = sorted[sorted.len() / 2];
+    let mean = sorted.iter().sum::<i64>() / sorted.len() as i64;
+    let mut out = vec![
+        String::new(),
+        format!(
+            "Waited in Ready ({} item(s): from the first read that saw it Ready to its build's first session)",
+            waits.len()
+        ),
+        format!(
+            "  median {} · mean {} · longest {}",
+            minutes(median),
+            minutes(mean),
+            minutes(waits[0].1)
+        ),
+    ];
+    for (item, ns) in waits.iter().take(5) {
+        let title = snap
+            .and_then(|s| s.item(*item))
+            .map(|i| crate::project::contract::strip_tag(&i.title).to_string())
+            .unwrap_or_default();
+        let name: String = format!("#{item} {title}").chars().take(28).collect();
+        out.push(format!("  {name:<28} {}", minutes(*ns)));
+    }
+    out
+}
+
 /// What the Observability screen shows of a hub's sessions (spec §9.3):
 /// what is going, the totals, and the cost by step, harness, milestone
 /// and executor, most expensive first. `since` says what the window is.
 pub fn observability_lines(
     launches: &[StepLaunch],
     snap: Option<&Snapshot>,
+    extra: &Extra,
     since: &str,
     now_ns: i64,
 ) -> Vec<String> {
@@ -661,7 +825,9 @@ pub fn observability_lines(
         name.chars().take(28).collect()
     });
     out.extend(critique_lines(launches, now_ns));
+    out.extend(ready_wait_lines(launches, &extra.ready_seen, snap));
     out.extend(build_time_lines(launches, snap));
+    out.extend(failure_lines(launches, &extra.failures, now_ns));
     let failed: Vec<&StepLaunch> = launches.iter().filter(|l| l.errors > 0).collect();
     if !failed.is_empty() {
         out.push(String::new());
@@ -1143,7 +1309,7 @@ pub(crate) mod tests {
         assert!(m[1].unpriced, "{:?}", m[1]);
         // a session with no generation has none, and is in no model's row
         assert!(all[1].models.is_empty());
-        let obs = observability_lines(&all, None, "ever", t0).join("\n");
+        let obs = observability_lines(&all, None, &Extra::default(), "ever", t0).join("\n");
         let at = obs.find("By model\n  claude-sonnet-4-5-20250929   1 session(s) · ");
         assert!(at.is_some(), "{obs}");
         assert!(
@@ -1232,9 +1398,94 @@ pub(crate) mod tests {
         );
         // no critique, no section; the step's own grouping keeps one row
         assert!(critique_lines(&launches[..1], 0).is_empty());
-        let obs = observability_lines(&launches, None, "ever", 0).join("\n");
+        let obs = observability_lines(&launches, None, &Extra::default(), "ever", 0).join("\n");
         assert!(obs.contains("By step\n  critique "), "{obs}");
         assert!(!obs.contains("  critique:spec"), "{obs}");
+    }
+
+    #[test]
+    fn the_last_failures_are_the_runs_that_did_not_finish_with_their_reason() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, status TEXT, error TEXT,
+                                         started_ns INTEGER, ended_ns INTEGER);
+             INSERT INTO workflow_runs VALUES
+               ('r-ok', 'finished', NULL, 0, 10),
+               ('r-old', 'failed', '\n step build: the reviewer never approved\nmore', 0, 60000000000),
+               ('r-new', 'budget-exhausted', NULL, 0, 120000000000),
+               ('r-other', 'failed', 'not of these sessions', 0, 5);",
+        )
+        .unwrap();
+        let with_run = |item: u64, step: &str, run: &str| {
+            let mut l = session(item, step, 1, 0, Some(1));
+            l.project.run = run.into();
+            l
+        };
+        let launches = vec![
+            with_run(12, "build", "r-ok"),
+            with_run(12, "build", "r-old"),
+            with_run(12, "build", "r-old"),
+            with_run(15, "spec", "r-new"),
+            with_run(15, "spec", ""),
+        ];
+        let failures = run_failures(&conn, &launches).unwrap();
+        assert_eq!(
+            failures.iter().map(|f| f.run.as_str()).collect::<Vec<_>>(),
+            ["r-new", "r-old"]
+        );
+        let now = 180_000_000_000;
+        assert_eq!(
+            failure_lines(&launches, &failures, now)[1..],
+            [
+                "Last failures (2)",
+                "  #15 spec · budget-exhausted · 1m ago · run r-new",
+                "      (no reason recorded)",
+                "  #12 build · failed · 2m ago · run r-old",
+                "      step build: the reviewer never approved",
+            ]
+        );
+        // a window that holds none of the runs says nothing
+        assert!(failure_lines(&launches[..1], &failures, now).is_empty());
+        let extra = Extra {
+            failures,
+            ready_seen: Vec::new(),
+        };
+        let obs = observability_lines(&launches, None, &extra, "ever", now).join("\n");
+        assert!(obs.contains("Last failures (2)"), "{obs}");
+    }
+
+    #[test]
+    fn the_wait_in_ready_is_from_the_first_sighting_to_the_builds_first_session() {
+        let min = 60_000_000_000i64;
+        let launches = vec![
+            // #12: seen Ready at 0, built from minute 120
+            session(12, "build", 1, 120, Some(150)),
+            session(12, "build", 1, 150, Some(160)),
+            // #15: seen at minute 10, fixed from minute 30
+            session(15, "fix", 1, 30, Some(40)),
+            // #13: its build started before it was ever seen in Ready
+            session(13, "build", 1, 5, Some(9)),
+            // a document step is not a build
+            session(16, "spec", 1, 300, Some(310)),
+        ];
+        let seen = vec![(12, 0), (13, 50 * min), (15, 10 * min), (16, 0), (99, 0)];
+        assert_eq!(
+            ready_wait_lines(&launches, &seen, Some(&snapshot()))[1..],
+            [
+                "Waited in Ready (2 item(s): from the first read that saw it Ready to its build's first session)",
+                "  median 2h00m · mean 70m · longest 2h00m",
+                "  #12 ver                      2h00m",
+                "  #15 filtrar                  20m",
+            ]
+        );
+        // nothing seen in Ready: the section is absent
+        assert!(ready_wait_lines(&launches, &[], None).is_empty());
+        let extra = Extra {
+            ready_seen: seen,
+            ..Default::default()
+        };
+        let obs = observability_lines(&launches, None, &extra, "ever", 400 * min).join("\n");
+        assert!(obs.contains("Waited in Ready (2 item(s)"), "{obs}");
     }
 
     #[test]
@@ -1393,14 +1644,24 @@ pub(crate) mod tests {
         );
         assert_eq!(card_line(&ItemTotals::default()), None);
 
-        let obs = observability_lines(&all, Some(&snap), "ever", t0 + 500_000_000_000).join("\n");
+        let obs = observability_lines(
+            &all,
+            Some(&snap),
+            &Extra::default(),
+            "ever",
+            t0 + 500_000_000_000,
+        )
+        .join("\n");
         assert!(obs.starts_with("ever: 3 session(s)"), "{obs}");
         assert!(obs.contains("Going now (0)"), "{obs}");
         assert!(obs.contains("By step\n  build"), "{obs}");
         assert!(obs.contains("By harness\n  claude"), "{obs}");
         assert!(obs.contains("By executor\n  operator"), "{obs}");
         assert!(obs.contains("#12 ver"), "{obs}");
-        assert!(observability_lines(&[], None, "the last day", 0)[1].contains("no step"));
+        assert!(
+            observability_lines(&[], None, &Extra::default(), "the last day", 0)[1]
+                .contains("no step")
+        );
 
         // the timeline: a row a session, in order, on one axis
         let tl = timeline_lines(&r, t0 + 500_000_000_000, 40);

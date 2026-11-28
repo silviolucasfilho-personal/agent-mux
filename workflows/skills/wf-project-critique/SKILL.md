@@ -16,6 +16,7 @@ Você audita um documento gerado, procurando o que faria a implementação sair 
 - `args.spec` — o spec.md, quando o documento auditado é o plano ou a decomposição
 - `args.plan` — o plan.md, quando o documento auditado é a decomposição
 - `args.tech_context`, `args.tech_override` — a fronteira técnica declarada, quando o documento auditado é o plano
+- `args.decisions` — as decisões que o Tech Leader já tomou sobre achados de uma crítica anterior, quando há alguma (vazio quando não há). Leia por último, depois dos documentos, e siga o que o próprio bloco diz: uma afirmação de que o documento está correto é contexto, não uma ordem de silêncio, e um achado aceito como risco não deve ser levantado de novo
 
 Leia a seção abaixo que corresponde a `args.kind` e ignore as outras.
 

@@ -18,14 +18,30 @@
 //!   shown as a warning when it changes: the `Depende de:` lines, which
 //!   decide the order of a Feature's Stories, and HTML comments.
 //!
+//! Since spec §42 an edit also changes:
+//!
+//! - **The type.** The title's tag, the type label and the board's
+//!   `Work Item Type` change together. The stage stays where it is, and
+//!   the plan says so when the new type is born elsewhere.
+//! - **The assignees**, as a whole list (`none` empties it).
+//! - **The area**: the board's `Area` field, one of spec-wave's six.
+//! - **Other labels**, added and removed by name. A type tag and a
+//!   priority are refused here, since each has a field of its own.
+//! - **A milestone that does not exist yet**, created only when asked.
+//! - **The `Prioridade` and `Área` lines** of the description's
+//!   `## Metadados` block follow the priority and the area when the
+//!   block has them; a line is never added.
+//!
 //! [`Ops::edit_plan`] only reads, and says what would change; a field
 //! that already has the value asked for is not a change.
 //! [`Ops::edit_write`] writes a plan.
 
 use super::assist::hash;
-use super::contract::{FIELD_PRIORITY, PRIORITIES, parse_dependencies, strip_tag};
+use super::contract::{
+    AREAS, FIELD_AREA, FIELD_PRIORITY, FIELD_TYPE, PRIORITIES, parse_dependencies, strip_tag,
+};
 use super::ops::{Ops, Report};
-use super::{Item, Milestone, github, snapshot, write};
+use super::{Item, ItemType, Milestone, github, snapshot, write};
 
 /// The word that empties a priority or a milestone.
 pub const NONE: &str = "none";
@@ -42,6 +58,15 @@ pub struct Edit {
     /// The hash of the description the new one was written from. With it,
     /// a description that changed on GitHub since is never replaced.
     pub body_base: Option<String>,
+    pub item_type: Option<ItemType>,
+    /// The whole list of logins; empty takes everyone off.
+    pub assignees: Option<Vec<String>>,
+    /// `Some(None)` empties the board's field.
+    pub area: Option<Option<String>>,
+    pub add_labels: Vec<String>,
+    pub remove_labels: Vec<String>,
+    /// A milestone named by a title nobody has is created.
+    pub create_milestone: bool,
 }
 
 impl Edit {
@@ -50,6 +75,26 @@ impl Edit {
             && self.priority.is_none()
             && self.milestone.is_none()
             && self.body.is_none()
+            && self.item_type.is_none()
+            && self.assignees.is_none()
+            && self.area.is_none()
+            && self.add_labels.is_empty()
+            && self.remove_labels.is_empty()
+    }
+
+    /// A list typed with commas: the names, trimmed, none twice. `none`
+    /// or nothing is the empty list.
+    pub fn list(raw: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in raw.split(',').map(|n| n.trim().trim_start_matches('@')) {
+            if !name.is_empty()
+                && !name.eq_ignore_ascii_case(NONE)
+                && !out.iter().any(|x| x == name)
+            {
+                out.push(name.to_string());
+            }
+        }
+        out
     }
 
     /// `none` (any case) or nothing typed empties; anything else is a value.
@@ -71,6 +116,48 @@ pub struct PriorityChange {
     pub board: bool,
 }
 
+/// A type change, resolved against the issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeChange {
+    pub to: ItemType,
+    /// Type labels the issue has that must go.
+    pub remove: Vec<String>,
+    /// Whether the label of `to` is missing.
+    pub add: bool,
+    /// Whether the board's field differs.
+    pub board: bool,
+}
+
+/// Names to add and names to remove: assignees, or labels.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Names {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
+/// Sets the value of a `- **<key>:** …` line of a description, wherever
+/// it is; `None` takes the line out. A description without the line is
+/// answered as it is: a line is never added.
+pub fn set_meta_line(body: &str, key: &str, value: Option<&str>) -> String {
+    let prefix = format!("- **{key}:**");
+    let mut out: Vec<String> = Vec::new();
+    for line in body.lines() {
+        if line.trim_start().starts_with(&prefix) {
+            if let Some(v) = value {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                out.push(format!("{indent}{prefix} {v}"));
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    let mut text = out.join("\n");
+    if body.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 /// What an edit changes, resolved against GitHub as it is now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditPlan {
@@ -83,6 +170,13 @@ pub struct EditPlan {
     /// The milestone's number and title; `Some(None)` takes the item out.
     pub milestone: Option<Option<(u64, String)>>,
     pub body: Option<String>,
+    pub item_type: Option<TypeChange>,
+    pub assignees: Option<Names>,
+    /// The board's `Area`; `Some(None)` empties it.
+    pub area: Option<Option<String>>,
+    pub labels: Option<Names>,
+    /// The title of a milestone to create before the issue is put in it.
+    pub create_milestone: Option<String>,
     /// What would change, for a reader.
     pub lines: Vec<String>,
     pub warnings: Vec<String>,
@@ -95,6 +189,10 @@ impl EditPlan {
             && self.priority.is_none()
             && self.milestone.is_none()
             && self.body.is_none()
+            && self.item_type.is_none()
+            && self.assignees.is_none()
+            && self.area.is_none()
+            && self.labels.is_none()
     }
 
     /// The plan as text: the changes, then the warnings.
@@ -214,8 +312,35 @@ impl<'a> Ops<'a> {
     pub fn edit_plan(&self, number: u64, edit: &Edit) -> Result<EditPlan, String> {
         if edit.is_empty() {
             return Err(
-                "nothing to change: give --title, --priority, --milestone or --body-file".into(),
+                "nothing to change: give --title, --type, --priority, --area, --milestone, --assignee, --add-label, --remove-label or --body-file".into(),
             );
+        }
+        if let Some(Some(a)) = &edit.area
+            && !AREAS.contains(&a.as_str())
+        {
+            return Err(format!(
+                "\"{a}\" is not an area; one of: {}, or {NONE}",
+                AREAS.join(", ")
+            ));
+        }
+        for l in edit.add_labels.iter().chain(&edit.remove_labels) {
+            if ItemType::ALL.iter().any(|t| t.tag() == l) {
+                return Err(format!(
+                    "{l} is the item's type: change it with --type, not as a label"
+                ));
+            }
+            if PRIORITIES.contains(&l.as_str()) {
+                return Err(format!(
+                    "{l} is a priority: change it with --priority, not as a label"
+                ));
+            }
+        }
+        if let Some(l) = edit
+            .add_labels
+            .iter()
+            .find(|l| edit.remove_labels.contains(l))
+        {
+            return Err(format!("the label \"{l}\" is both added and removed"));
         }
         if let Some(Some(p)) = &edit.priority
             && !PRIORITIES.contains(&p.as_str())
@@ -241,22 +366,159 @@ impl<'a> Ops<'a> {
             priority: None,
             milestone: None,
             body: None,
+            item_type: None,
+            assignees: None,
+            area: None,
+            labels: None,
+            create_milestone: None,
             lines: vec![format!("#{number} {}", item.title)],
             warnings: Vec::new(),
         };
 
+        // the type first: the title's tag follows it
+        let mut current_title = item.title.clone();
+        if let Some(to) = edit.item_type {
+            let have: Vec<String> = item
+                .labels
+                .iter()
+                .filter(|l| ItemType::ALL.iter().any(|t| t.tag() == l.as_str()))
+                .cloned()
+                .collect();
+            let remove: Vec<String> = have.iter().filter(|l| *l != to.tag()).cloned().collect();
+            let add = !have.iter().any(|l| l == to.tag());
+            let board = item.board_item.is_some()
+                && item.fields.get(FIELD_TYPE).map(String::as_str) != Some(to.as_str());
+            let retitled = format!("{} {}", to.tag(), strip_tag(item.title.trim()).trim());
+            if !remove.is_empty() || add || board || item.item_type != Some(to) {
+                plan.lines.push(format!(
+                    "  type         {} → {} (the title's tag, the label and the board's {FIELD_TYPE})",
+                    item.item_type.map_or("none", ItemType::as_str),
+                    to.as_str()
+                ));
+                if let Some(stage) = &item.stage {
+                    plan.warnings.push(format!(
+                        "its stage stays {stage}: a type change moves nothing on the board"
+                    ));
+                }
+                if item.parent.is_some() || !item.children.is_empty() {
+                    plan.warnings.push(
+                        "its parent and its children stay as they are: check that the hierarchy still makes sense"
+                            .into(),
+                    );
+                }
+                if retitled != item.title {
+                    plan.title = Some(retitled.clone());
+                }
+                current_title = retitled;
+                plan.item_type = Some(TypeChange {
+                    to,
+                    remove,
+                    add,
+                    board,
+                });
+            }
+        }
+
         if let Some(typed) = &edit.title {
-            let title = new_title(&item.title, typed)?;
+            let title = new_title(&current_title, typed)?;
             if title != item.title {
                 plan.lines
                     .push(format!("  title        «{}» → «{title}»", item.title));
-                if tag_of(typed.trim()).is_some_and(|t| Some(t) != tag_of(&item.title)) {
+                if edit.item_type.is_none()
+                    && tag_of(typed.trim()).is_some_and(|t| Some(t) != tag_of(&item.title))
+                {
                     plan.warnings.push(
-                        "the tag typed in the title was dropped: an edit never changes an item's type"
+                        "the tag typed in the title was dropped: the type changes with --type"
                             .into(),
                     );
                 }
                 plan.title = Some(title);
+            }
+        }
+
+        if let Some(want) = &edit.assignees {
+            let names = Names {
+                add: want
+                    .iter()
+                    .filter(|w| !item.assignees.iter().any(|h| h.eq_ignore_ascii_case(w)))
+                    .cloned()
+                    .collect(),
+                remove: item
+                    .assignees
+                    .iter()
+                    .filter(|h| !want.iter().any(|w| w.eq_ignore_ascii_case(h)))
+                    .cloned()
+                    .collect(),
+            };
+            if !names.add.is_empty() || !names.remove.is_empty() {
+                let list = |n: &[String]| {
+                    if n.is_empty() {
+                        "none".to_string()
+                    } else {
+                        n.iter()
+                            .map(|x| format!("@{x}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                };
+                plan.lines.push(format!(
+                    "  assignees    {} → {}",
+                    list(&item.assignees),
+                    list(want)
+                ));
+                plan.assignees = Some(names);
+            }
+        }
+
+        if let Some(to) = &edit.area {
+            let on_board = item.fields.get(FIELD_AREA);
+            if on_board != to.as_ref() {
+                let mut line = format!(
+                    "  area         {} → {}",
+                    show(on_board.map(String::as_str)),
+                    show(to.as_deref())
+                );
+                if item.board_item.is_none() {
+                    line.push_str(" (only the description's line: the issue is not on the board, or the board was not read)");
+                }
+                plan.lines.push(line);
+                plan.area = Some(to.clone());
+            }
+        }
+
+        if !edit.add_labels.is_empty() || !edit.remove_labels.is_empty() {
+            let names = Names {
+                add: edit
+                    .add_labels
+                    .iter()
+                    .filter(|l| !item.has_label(l))
+                    .cloned()
+                    .collect(),
+                remove: edit
+                    .remove_labels
+                    .iter()
+                    .filter(|l| item.has_label(l))
+                    .cloned()
+                    .collect(),
+            };
+            if !names.add.is_empty() || !names.remove.is_empty() {
+                let mut parts = Vec::new();
+                if !names.add.is_empty() {
+                    parts.push(format!("+ {}", names.add.join(", ")));
+                }
+                if !names.remove.is_empty() {
+                    parts.push(format!("− {}", names.remove.join(", ")));
+                }
+                plan.lines
+                    .push(format!("  labels       {}", parts.join("  ")));
+                for l in names.add.iter().chain(&names.remove) {
+                    if l.starts_with("spec-wave:") {
+                        plan.warnings.push(format!(
+                            "`{l}` is a label the flow reads: the next step of the item may change, and the repository's own Actions may start"
+                        ));
+                    }
+                }
+                plan.labels = Some(names);
             }
         }
 
@@ -308,12 +570,36 @@ impl<'a> Ops<'a> {
                     )?;
                     let all: Vec<Milestone> =
                         raw.iter().filter_map(snapshot::milestone_of).collect();
-                    let m = resolve_milestone(&all, reference)?;
-                    if !m.open {
-                        plan.warnings
-                            .push(format!("the milestone \"{}\" is closed", m.title));
+                    match resolve_milestone(&all, reference) {
+                        Ok(m) => {
+                            if !m.open {
+                                plan.warnings
+                                    .push(format!("the milestone \"{}\" is closed", m.title));
+                            }
+                            Some((m.number, m.title.clone()))
+                        }
+                        // a title nobody has, and the operator asked for it
+                        Err(_)
+                            if edit.create_milestone
+                                && !reference.trim().trim_start_matches('#').is_empty()
+                                && !reference
+                                    .trim()
+                                    .trim_start_matches('#')
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit()) =>
+                        {
+                            let title = reference.trim().to_string();
+                            plan.lines.push(format!(
+                                "  new          the milestone \"{title}\" is created, open and with no due date"
+                            ));
+                            plan.create_milestone = Some(title.clone());
+                            Some((0, title))
+                        }
+                        Err(e) if edit.create_milestone => return Err(e),
+                        Err(e) => {
+                            return Err(format!("{e}. --create-milestone creates it"));
+                        }
                     }
-                    Some((m.number, m.title.clone()))
                 }
             };
             if target.as_ref().map(|(_, t)| t) != item.milestone.as_ref() {
@@ -326,24 +612,44 @@ impl<'a> Ops<'a> {
             }
         }
 
-        if let Some(body) = &edit.body {
+        // the description: the operator's new text, and the lines of its
+        // metadata block that say the priority and the area
+        let meta_priority = plan.priority.as_ref().map(|p| p.to.clone());
+        let meta_area = plan.area.clone();
+        if edit.body.is_some() || meta_priority.is_some() || meta_area.is_some() {
             // what is on GitHub now, never the cache
             let now = github::issue_detail(self.tools, self.cfg, number)?;
-            if let Some(base) = &edit.body_base
+            if let (Some(_), Some(base)) = (&edit.body, &edit.body_base)
                 && &hash(&now.body) != base
             {
                 return Err(format!(
                     "the description of #{number} changed on GitHub since it was read: nothing was written. Edit it again"
                 ));
             }
-            if now.body.trim() != body.trim() {
-                plan.lines.push(format!(
-                    "  description  replaced ({} → {} characters)",
-                    now.body.trim().chars().count(),
-                    body.trim().chars().count()
-                ));
-                plan.warnings.extend(body_warnings(&now.body, body));
-                plan.body = Some(body.clone());
+            let mut text = edit.body.clone().unwrap_or_else(|| now.body.clone());
+            let before = text.clone();
+            if let Some(p) = &meta_priority {
+                text = set_meta_line(&text, "Prioridade", p.as_deref());
+            }
+            if let Some(a) = &meta_area {
+                text = set_meta_line(&text, "Área", a.as_deref());
+            }
+            let lines_changed = text != before;
+            if now.body.trim() != text.trim() {
+                if edit.body.is_some() {
+                    plan.lines.push(format!(
+                        "  description  replaced ({} → {} characters)",
+                        now.body.trim().chars().count(),
+                        text.trim().chars().count()
+                    ));
+                    plan.warnings.extend(body_warnings(&now.body, &text));
+                }
+                if lines_changed {
+                    plan.lines.push(
+                        "  description  its `## Metadados` lines follow (Prioridade, Área)".into(),
+                    );
+                }
+                plan.body = Some(text);
             }
         }
 
@@ -373,6 +679,14 @@ impl<'a> Ops<'a> {
             }
         };
 
+        // a milestone that does not exist yet is made first
+        let mut created: Option<u64> = None;
+        if let Some(title) = &plan.create_milestone {
+            let number = write::create_milestone(tools, cfg, title).map_err(|e| after(&r, e))?;
+            r.say(format!("the milestone \"{title}\" was created (#{number})"));
+            created = Some(number);
+        }
+
         if plan.title.is_some() || plan.milestone.is_some() {
             write::patch_issue(
                 tools,
@@ -381,7 +695,7 @@ impl<'a> Ops<'a> {
                 plan.title.as_deref(),
                 plan.milestone
                     .as_ref()
-                    .map(|m| m.as_ref().map(|(number, _)| *number)),
+                    .map(|m| m.as_ref().map(|(number, _)| created.unwrap_or(*number))),
             )
             .map_err(|e| after(&r, e))?;
             if let Some(t) = &plan.title {
@@ -407,6 +721,80 @@ impl<'a> Ops<'a> {
             let _ = std::fs::remove_file(&file);
             wrote.map_err(|e| after(&r, e))?;
             r.say(format!("#{n}: the description was replaced"));
+        }
+
+        if let Some(t) = &plan.item_type {
+            if t.add {
+                write::add_label(tools, cfg, n, t.to.tag()).map_err(|e| after(&r, e))?;
+            }
+            // the new tag is on before an old one goes: never without a type
+            for old in &t.remove {
+                write::remove_label(tools, cfg, n, old).map_err(|e| after(&r, e))?;
+            }
+            r.say(format!("#{n}: type → {}", t.to.as_str()));
+            if t.board
+                && let Some(id) = &plan.board_item
+            {
+                match self
+                    .board()
+                    .and_then(|b| write::set_field(tools, cfg, &b, id, FIELD_TYPE, t.to.as_str()))
+                {
+                    Ok(true) => r.say(format!("#{n}: the board's {FIELD_TYPE} → {}", t.to.as_str())),
+                    Ok(false) => r.say(format!(
+                        "! the board has no `{FIELD_TYPE}` field or option for {}: the label and the title were changed",
+                        t.to.as_str()
+                    )),
+                    Err(e) => r.say(format!("! the board's {FIELD_TYPE} was not changed: {e}")),
+                }
+            }
+        }
+
+        if let Some(a) = &plan.assignees {
+            write::set_assignees(tools, cfg, n, &a.add, &a.remove).map_err(|e| after(&r, e))?;
+            let mut parts = Vec::new();
+            if !a.add.is_empty() {
+                parts.push(format!("+ {}", a.add.join(", ")));
+            }
+            if !a.remove.is_empty() {
+                parts.push(format!("− {}", a.remove.join(", ")));
+            }
+            r.say(format!("#{n}: assignees {}", parts.join("  ")));
+        }
+
+        if let Some(l) = &plan.labels {
+            for name in &l.add {
+                write::add_label(tools, cfg, n, name).map_err(|e| after(&r, e))?;
+                r.say(format!("#{n}: label + {name}"));
+            }
+            for name in &l.remove {
+                write::remove_label(tools, cfg, n, name).map_err(|e| after(&r, e))?;
+                r.say(format!("#{n}: label − {name}"));
+            }
+        }
+
+        if let Some(to) = &plan.area {
+            match &plan.board_item {
+                Some(id) => {
+                    let done = self.board().and_then(|b| match to {
+                        Some(a) => write::set_field(tools, cfg, &b, id, FIELD_AREA, a),
+                        None => write::clear_field(tools, cfg, &b, id, FIELD_AREA),
+                    });
+                    match done {
+                        Ok(true) => r.say(format!(
+                            "#{n}: the board's {FIELD_AREA} → {}",
+                            show(to.as_deref())
+                        )),
+                        Ok(false) => r.say(format!(
+                            "! the board has no `{FIELD_AREA}` field or option for {}",
+                            show(to.as_deref())
+                        )),
+                        Err(e) => r.say(format!("! the board's {FIELD_AREA} was not changed: {e}")),
+                    }
+                }
+                None => r.say(format!(
+                    "! #{n} is not on the board: its {FIELD_AREA} field was not changed"
+                )),
+            }
         }
 
         if let Some(p) = &plan.priority {
@@ -479,6 +867,7 @@ mod tests {
         let arms = format!(
             r#"  "api repos/acme/hub/milestones"*) cat "{d}/milestones.json" ;;
   "issue view 5 "*) cat "{d}/detail.json" ;;
+  "api -X POST repos/acme/hub/milestones"*) echo '{{"number":7,"title":"x"}}' ;;
   *"clearProjectV2ItemFieldValue"*) echo '{{"data":{{"clearProjectV2ItemFieldValue":{{"projectV2Item":{{"id":"x"}}}}}}}}' ;;
   "issue edit 5 -R acme/hub --body-file"*) eval "last=\${{$#}}"; cp "$last" "{d}/body-written" ;;"#,
             d = root.display()
@@ -605,6 +994,7 @@ mod tests {
                     milestone: Some(Some("v2".into())),
                     body: Some("Texto novo\n".into()),
                     body_base: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -653,6 +1043,7 @@ mod tests {
                     milestone: Some(Some("v2".into())),
                     body: Some("Texto novo\n".into()),
                     body_base: Some(hash("Texto antigo")),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -724,6 +1115,7 @@ mod tests {
                     milestone: Some(None),
                     body: Some("Texto antigo\n".into()),
                     body_base: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -844,8 +1236,152 @@ mod tests {
             .unwrap();
         assert_eq!(plan.title.as_deref(), Some("[FEATURE] Pedidos novos"));
         let w = plan.warnings.join("\n");
-        assert!(w.contains("never changes an item's type"), "{w}");
+        assert!(w.contains("the type changes with --type"), "{w}");
         assert!(w.contains("\"v0\" is closed"), "{w}");
         assert!(w.contains("`Depende de:` lines change"), "{w}");
+    }
+
+    #[test]
+    fn a_metadata_line_follows_its_value_and_is_never_added() {
+        let body = "Texto\n\n## Metadados\n- **Área:** Backend\n  - **Prioridade:** P2\n";
+        assert_eq!(
+            set_meta_line(body, "Prioridade", Some("P0")),
+            "Texto\n\n## Metadados\n- **Área:** Backend\n  - **Prioridade:** P0\n"
+        );
+        assert_eq!(
+            set_meta_line(body, "Área", None),
+            "Texto\n\n## Metadados\n  - **Prioridade:** P2\n"
+        );
+        // no such line: the text is answered as it is
+        assert_eq!(set_meta_line("Texto", "Prioridade", Some("P1")), "Texto");
+        assert_eq!(Edit::list(" @ana, bia ,ana,, none"), ["ana", "bia"]);
+        assert!(Edit::list("none").is_empty());
+    }
+
+    #[test]
+    fn the_type_the_people_the_area_the_labels_and_a_new_milestone_are_written() {
+        let f = fx(
+            node(
+                5,
+                "[FEATURE] Pedidos",
+                &["[FEATURE]", "P1", "stale"],
+                Some("📋 Spec"),
+                r#",{"name":"P1","field":{"name":"Priority"}},{"name":"Feature","field":{"name":"Work Item Type"}}"#,
+            ),
+            "Texto\n\n## Metadados\n- **Área:** Frontend\n- **Prioridade:** P1\n",
+        );
+        let ops = f.ops();
+        let edit = Edit {
+            item_type: Some(ItemType::Bug),
+            assignees: Some(vec!["ana".into(), "bia".into()]),
+            area: Some(Some("Backend".into())),
+            add_labels: vec!["spec-wave:bug-approved".into(), "stale".into()],
+            remove_labels: vec!["stale-not-there".into()],
+            milestone: Some(Some("v3 nova".into())),
+            create_milestone: true,
+            ..Default::default()
+        };
+        let plan = ops.edit_plan(5, &edit).unwrap();
+        assert!(f.writes().is_empty(), "a plan writes nothing");
+        let text = plan.text().join("\n");
+        for want in [
+            "type         Feature → Bug",
+            "assignees    none → @ana, @bia",
+            "area         none → Backend",
+            // `stale` is there already, `stale-not-there` is not
+            "labels       + spec-wave:bug-approved",
+            "the milestone \"v3 nova\" is created",
+            "milestone    none → v3 nova",
+            "its `## Metadados` lines follow",
+            "! its stage stays 📋 Spec",
+            "! `spec-wave:bug-approved` is a label the flow reads",
+        ] {
+            assert!(text.contains(want), "{want}\n{text}");
+        }
+        assert_eq!(plan.title.as_deref(), Some("[BUG] Pedidos"));
+
+        let r = ops.edit_write(&plan).unwrap();
+        let w = f.writes();
+        assert_eq!(
+            w[0],
+            "api -X POST repos/acme/hub/milestones -f title=v3 nova"
+        );
+        assert_eq!(
+            w[1],
+            "api -X PATCH repos/acme/hub/issues/5 -f title=[BUG] Pedidos -F milestone=7"
+        );
+        assert!(w[2].starts_with("issue edit 5 -R acme/hub --body-file "));
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("body-written")).unwrap(),
+            "Texto\n\n## Metadados\n- **Área:** Backend\n- **Prioridade:** P1\n"
+        );
+        assert_eq!(w[3], "issue edit 5 -R acme/hub --add-label [BUG]");
+        assert_eq!(w[4], "issue edit 5 -R acme/hub --remove-label [FEATURE]");
+        assert!(
+            w[5].contains("fieldId=F_TYPE") && w[5].contains("t_bug"),
+            "{w:#?}"
+        );
+        assert_eq!(w[6], "issue edit 5 -R acme/hub --add-assignee ana,bia");
+        assert_eq!(
+            w[7],
+            "issue edit 5 -R acme/hub --add-label spec-wave:bug-approved"
+        );
+        assert!(
+            w[8].contains("fieldId=F_AREA") && w[8].contains("a_backend"),
+            "{w:#?}"
+        );
+        assert_eq!(w.len(), 9, "{w:#?}");
+        assert!(
+            r.lines[0].contains("\"v3 nova\" was created (#7)"),
+            "{:?}",
+            r.lines
+        );
+
+        // what is refused, before any read
+        for (edit, why) in [
+            (
+                Edit {
+                    add_labels: vec!["[BUG]".into()],
+                    ..Default::default()
+                },
+                "change it with --type",
+            ),
+            (
+                Edit {
+                    remove_labels: vec!["P1".into()],
+                    ..Default::default()
+                },
+                "change it with --priority",
+            ),
+            (
+                Edit {
+                    area: Some(Some("Cozinha".into())),
+                    ..Default::default()
+                },
+                "is not an area",
+            ),
+            (
+                Edit {
+                    add_labels: vec!["x".into()],
+                    remove_labels: vec!["x".into()],
+                    ..Default::default()
+                },
+                "both added and removed",
+            ),
+        ] {
+            let e = ops.edit_plan(5, &edit).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        // a milestone nobody has is created only when asked
+        let e = ops
+            .edit_plan(
+                5,
+                &Edit {
+                    milestone: Some(Some("v9".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(e.contains("--create-milestone creates it"), "{e}");
     }
 }

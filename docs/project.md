@@ -18,12 +18,19 @@ None of spec-wave's programs is used: no CLI, no Action, no daemon.
 - **The board:** a GitHub Project titled `<repo> — Spec Wave` (`--title` names another), with the `Etapa` field and its twelve stages, `Work Item Type`, `Priority`, `Story Points`, `Area` and the text field `Release`, linked to the repository.
 - **The labels:** the forty of the flow (types, priorities, triggers, states and Bug origins), with spec-wave's colours and descriptions.
 - **The file:** a new `.spec-wave.json` in the folder, in the shape spec-wave's own `init` writes, with the board's ids as they were read back.
+- **The technical context:** in a hub with none, the scaffold of `.github/config/tech_context.yml`, which the plan step reads. `--no-tech-context` skips it.
+- **With `--workflows`, spec-wave's Actions:** its ten workflows and two issue templates in a hub, its two dispatchers in a code repository, as spec-wave 1.7.6 ships them.
+
+The files are written in the checkout, not through GitHub's API as spec-wave does: you commit them, with `.spec-wave.json`.
 
 ```
 agent-mux project init                      # reads, and says what it would do
 agent-mux project init --yes                # does it
 agent-mux project init --board 7 --yes      # adopt board #7 instead of creating one
 agent-mux project init --role code --hub acme/hub --yes
+agent-mux project init --workflows --yes    # also spec-wave's Actions and issue templates
+agent-mux project files --workflows         # later, in a repository that has the file: what is missing
+agent-mux project files --workflows --yes   # write it
 ```
 
 The repository is the folder's `origin`; `--repo owner/repo` names it where there is none. Without `--yes` the command only reads and prints its plan.
@@ -33,11 +40,14 @@ What it never does:
 - **Change the file.** A folder that has `.spec-wave.json` is refused before anything is read. The file is written last, so a run that stops leaves none.
 - **Change what exists on GitHub.** A label that is there keeps its colour and description. A board field that is there keeps its options; when an adopted board's `Etapa` lacks a stage, the plan says so and you add it on GitHub.
 - **Create a second board.** When the owner already has a board with the title, the command stops and names it: `--board N` adopts it and adds only the fields it lacks. That is also how a run that stopped after creating the board is finished (the error names the number).
-- **Install workflows.** No GitHub Action is installed, since agent-mux runs the steps. The result is what `spec-wave init --skip-files` makes; `spec-wave update` installs the Actions later if you want them.
+- **Install workflows unasked.** With no `--workflows` no GitHub Action is written, since agent-mux runs the steps: the result is what `spec-wave init --skip-files` makes, plus the scaffold.
+- **Replace a file.** A file of the set that is there is left as it is. `project files` says `there` when it is the template, `differs` when it is not, and `kept` for your `tech_context.yml`; bringing a workflow up to date is spec-wave's `update`.
 
 `--skip-project` writes a file that names no board, and `--skip-labels` creates none. `--provider` and `--model` fill the file's `ai` block, which only spec-wave's Actions read.
 
-`--role code --hub owner/repo` sets up a code repository of a hub: only the file is written, and the command prints the entry to add to the hub's `repositories`, which you add by hand because the hub's file exists.
+`--role code --hub owner/repo` sets up a code repository of a hub: only the file is written, and the command prints the entry to add to the hub's `repositories`. The hub's file exists, so agent-mux does not edit it: `agent-mux project repo link <slug> <owner/repo>`, run in the hub, has spec-wave's CLI do it.
+
+**spec-wave's own commands.** `update`, `refresh`, `mode`, `uninstall` and `repo` change things agent-mux never changes itself: a `.spec-wave.json` that exists (spec-wave writes it byte for byte), the installed workflows, the board's options, the repository variable that arms the Actions. agent-mux does not copy them. `agent-mux project update` (and the other four, and `agent-mux project spec-wave <any command>`) finds spec-wave's CLI, prints the command, and runs it in the folder of the file with your terminal: `spec-wave` when it is on `PATH`, else `npx --yes @spec-wave/cli@<the version in the file>`, which downloads the package from npm. Its prompts and its exit code are its own.
 
 A personal account is allowed with a warning: spec-wave's own CLI refuses one, because its GitHub App reaches only an organization's Projects. After the run, group the board's view by `Etapa` on GitHub, commit the file and run `agent-mux project doctor`.
 
@@ -59,7 +69,7 @@ F1 → **Open project** opens the Project of the selected session's folder.
 | Bugs | Bugs to triage first, then each later stage of a Bug's track |
 | UAT and release | What is in acceptance (Homologação) and what waits for deploy |
 | Milestones | Each open milestone, its Features and the state of each one's documents; tabs for its QA trail, its preflight and its audit |
-| Observability | What the Project's steps cost and what is running: totals, sessions going now, the cost by step, harness, model, milestone, executor and item, the critiques by document, and how long builds took, for the last 30 days and ever |
+| Observability | What the Project's steps cost and what is running: totals, sessions going now, the cost by step, harness, model, milestone, executor and item, the critiques by document, how long items waited in Ready and how long builds took, and the last runs that did not finish with their reason, for the last 30 days and ever |
 | Health | What `agent-mux project doctor` reports |
 
 The left column holds the screens and, under them, the selected screen's rows. The right pane shows the selected row.
@@ -85,7 +95,9 @@ The left column holds the screens and, under them, the selected screen's rows. T
 | `P` | Merge: the pull requests of a Feature's Stories in order, or of one Story or Bug |
 | `t` `R` `D` | On a Bug: accept, reject, mark a duplicate |
 | `d` `x` | On Development: dispatch the item to the fleet; take a dispatched item back to Backlog (`b` does the same on a Blocked card) |
+| `T` | On Development: dispatch the item to a named developer. You type their GitHub login, and a comment on the issue asks for it |
 | `Q` | Run QA on an item that is in QA (a Story, a Feature's pending Stories, or a Bug's regression test) |
+| `V` | Decide on the findings of the item's last critique: accept one as a known risk, or say the document is right |
 | `E` | Estimate the item in story points; with a proposal waiting, write it |
 | `W` | Propose a clearer description of the item; with a proposal waiting, write it |
 | `c` | Talk about the item: an interactive session with the item as its opening message |
@@ -96,7 +108,7 @@ The left column holds the screens and, under them, the selected screen's rows. T
 
 The **Trace** tab lists the runs of the item's steps, newest last, each with its sessions, tokens, cost and time; a Feature's tab includes the runs of its Stories and their Tasks. Under the list are the sessions of the selected run (work, review or critique, with the harness, turns and tools). `Enter` opens the run on the Run screen, and `Esc` there returns to the tab. It is read from the trace store each time the tab opens and on `Ctrl+R`; nothing is asked of GitHub.
 
-**The mouse.** A click chooses a screen, a row or a tab. A click on the row that is already chosen opens it, as `Enter` does, and a click on a heading folds it. On the item screen a click on a document, a child, a pull request or a run chooses it and a second click opens it; a click on a row at the left closes the item screen. The wheel moves what it is over: the screens, the rows, the pane's text or the item screen's list. A dialog takes no click: a form and a confirmation are answered on the keyboard.
+**The mouse.** A click chooses a screen, a row or a tab. A click on the row that is already chosen opens it, as `Enter` does, and a click on a heading folds it. On the item screen a click on a document, a child, a pull request or a run chooses it and a second click opens it; a click on a row at the left closes the item screen. The wheel moves what it is over: the screens, the rows, the pane's text or the item screen's list. A key named in the footer or in a dialog is pressed by a click on it or on its label (`y do it`, `Esc cancel`); a hint that names several keys (`↑↓`) is not a target. In a dialog a click chooses an option of a picker, and a second click on it is `Enter`; a click on a field of a form goes to it; the wheel moves a picker. A click outside a dialog does nothing, and a dialog whose text wraps takes only keys.
 
 A `!` at the right of a row means the item waits on you. A `~` beside a stage means it was derived, because the issue is not on the board.
 
@@ -111,7 +123,7 @@ The rules are spec-wave's:
 - **A Spike is moved by hand** on the board itself.
 - **A new item is born at its type's stage:** a Bug in triage (in Ready when P0), a Story or a Task in Ready and only under a parent, anything else in Backlog. It is put on the board, with its type, in the same step.
 - **Triage has three outcomes.** Accept adds `spec-wave:triaged` and moves the Bug to Ready; with a severity it replaces the priority label. A P2 or P3 Bug, or one with no severity, needs `spec-wave:bug-approved` first. Reject needs a reason and closes the issue as not planned. Duplicate needs the original's number, comments on both issues and closes this one. A reject and a duplicate never touch the stage.
-- **An edit changes four things of an issue.** `e` opens a form with the item's title, priority and milestone; `Enter` shows the changes and asks for your yes, and a field you did not change is not written. `Ctrl+O` on the form opens the description in your editor instead (`editor` in profiles.toml, `$VISUAL`, `$EDITOR`, `vi`): it is read from GitHub at that moment, and when the editor closes agent-mux asks before replacing it. A description that changed on GitHub in the meantime is never replaced. `agent-mux project edit <n>` does the same from a shell (below).
+- **An edit changes an issue.** `e` opens a form with the item's title, type, priority, area, milestone (the last choice creates one, named in the field under it), assignees and labels; `Enter` shows the changes and asks for your yes, and a field you did not change is not written. `Ctrl+O` on the form opens the description in your editor instead (`editor` in profiles.toml, `$VISUAL`, `$EDITOR`, `vi`): it is read from GitHub at that moment, and when the editor closes agent-mux asks before replacing it. A description that changed on GitHub in the meantime is never replaced. `agent-mux project edit <n>` does the same from a shell (below).
 - **The board follows the pull requests only when you say so.** With no Action running, nobody moves an item when its pull request is ready, approved or merged. `A` (and `agent-mux project advance`) lists those moves and makes them on your yes.
 
 What agent-mux writes on an issue (the parent line, the triage and repair comments) is in spec-wave's own words, so an issue reads the same whichever tool acted on it.
@@ -124,14 +136,23 @@ Items that wait on you are also rows of the inbox (`I`), under **Projects**, for
 agent-mux project edit <n> --title "…"                the plan: what would change
 agent-mux project edit <n> --priority P1 --milestone "v2" --yes
 agent-mux project edit <n> --body-file new.md --yes   the whole description, from a file (- reads the input)
+agent-mux project edit <n> --type Bug --area Backend --assignee ana,bia --yes
+agent-mux project edit <n> --add-label x,y --remove-label z --yes
+agent-mux project edit <n> --milestone "v3" --create-milestone --yes
 ```
 
 Without `--yes` the command reads the issue and prints what would change, and writes nothing. What it changes:
 
-- **The title, never the type.** The issue keeps its `[TYPE]` tag: you type the title without it, and a tag you type is dropped with a warning.
+- **The title.** The issue keeps its `[TYPE]` tag: you type the title without it, and a tag you type is dropped with a warning.
+- **The type** (`--type`, one of spec-wave's eight). The title's tag, the type label and the board's `Work Item Type` change together. Nothing else moves: the plan warns that the stage stays, and that the parent and the children stay as they are.
+- **The assignees** (`--assignee`), as the whole list of logins; `none` takes everyone off.
+- **The area** (`--area`, one of Frontend, Backend, Mobile, Infra, DevOps, Data, or `none`): the board's `Area` field.
+- **Other labels** (`--add-label`, `--remove-label`, names with commas). A type tag and a priority are refused here, since each has its own flag. A `spec-wave:` label is a warning: the flow reads it, and the repository's own Actions may start on it. A label the repository does not have is GitHub's error.
 - **The priority** is one of `P0` to `P3`, or `none`. The issue's priority label is replaced, never added to, and the board's `Priority` field is set or emptied with it. An issue that is not on the board changes only its label, and a board with no such field or option is said in a line.
-- **The milestone** is named by its title or its number, or `none`. It must exist: an unknown one is refused with the list of those there are. A closed one is a warning.
+- **The milestone** is named by its title or its number, or `none`. An unknown one is refused with the list of those there are, unless you add `--create-milestone`: then a title nobody has is created, open and with no due date, and the issue put in it. A closed one is a warning.
 - **The description** is replaced whole by the file's text. An empty file is refused. When the new text changes the `Depende de:` lines, which decide the order a Feature's Stories are built in, or drops an HTML comment tools read, the plan warns before you say yes.
+
+When the priority or the area changes and the description's `## Metadados` block has a `- **Prioridade:**` or `- **Área:**` line, that line follows; a line is never added, and `none` takes it out.
 
 A value the issue already has is not a change: nothing is written for it, and a run with nothing to change says so. The title and the milestone are written in one call, then the description, then the priority; an error names what was written before it.
 
@@ -155,6 +176,26 @@ How a step works:
 - **agent-mux publishes.** It commits the file on top of the remote's default branch in a temporary worktree, pushes it to `spec-wave/<n>-<step>`, opens a pull request and comments on the issue. Your checkout is not touched, the default branch is never pushed, and nothing is merged.
 - **The next step waits for your merge.** A document in a pull request blocks the step after it (`pr-pending`) and is never generated again over your review.
 - **The critique** answers findings, each `grave` or `menor`, in a 🔎 comment on the issue. A grave one adds `spec-wave:critique-failed` and stops the flow for you: correct the document, remove the label, then `agent-mux project run <n> --step critique` audits it again as it is. The third failed audit in a row adds `spec-wave:needs-human` and calls no model.
+
+### Deciding on a finding
+
+Correcting the document is one answer to a finding. When the document is right, or the finding is a risk you accept, you say so and it stops blocking:
+
+```
+agent-mux project decide <n>                               the last critique's findings, each with its fingerprint
+agent-mux project decide <n> --accept b63a4189 --note "known, out in v2" --yes
+agent-mux project decide <n> --correct 91c2 --guidance "read the data section first" --yes
+agent-mux project decide <n> --clear b63a4189 --yes        take a decision back
+```
+
+- **`--accept`** takes a finding as a known risk. The next critique is told not to raise it; if it does, it does not block, `spec-wave:risk-accepted` is added and a ⚠️ comment keeps the risk and your note in sight.
+- **`--correct`** says the document is right. The next critique reads that as context and may still disagree, saying why; either way that finding does not block.
+- **`--guidance`** is an instruction for the next critique (`none` removes it), and `--note` is the reason for the decisions of that call.
+- A finding is named by its fingerprint or by four or more of its first characters. `--kind` chooses the critique (`spec`, `plan`, `stories`, `bug`, `qa`) when the last one is not the one you mean.
+
+The decisions are one comment on the issue, in spec-wave's own format, so its CLI, its Actions and its UI read the same state. A new call carries the earlier decisions it did not change. Nothing else is written: the labels stay, and the decisions take effect when you run the critique again (`agent-mux project run <n> --step critique`). A decision follows the finding's text, so a finding that comes back reworded in substance is a new one.
+
+On the screens `V` reads the last critique's findings and opens them as a list: `←`/`→` choose per finding, the two lines under them are the instruction and the reason, and `Enter` shows what will be written.
 - **The comments and labels are spec-wave's**, the attempt marker included, so either tool counts the other's attempts.
 
 ### The decomposition
@@ -236,11 +277,11 @@ Running one Story on its own follows the same rules: it is stacked on the Story 
 
 `agent-mux project merge <feature>` merges a stack in order: it points each pull request at the default branch before merging it and deletes the branches at the end.
 
-### A Story across repositories
+### An item across repositories
 
-A Story with several `repo:<slug>` labels is built one repository at a time, in the order of the labels: one run (two sessions), one branch and one draft pull request in each, all with `Closes <owner>/<hub>#<n>`. Each session is told which repository is its own, which are the others and which were delivered already, and that a Task or criterion that belongs wholly to another repository does not apply to it. The board moves to Code Review, and a Feature's drafts are marked ready, only after the last repository. A run that stops resumes at the first repository with no pull request.
+A Story with several `repo:<slug>` labels (and a Bug or a Task with several) is built one repository at a time, in the order of the labels: one run (two sessions), one branch and one draft pull request in each, all with `Closes <owner>/<hub>#<n>`. Each session is told which repository is its own, which are the others and which were delivered already, and that a Task or criterion that belongs wholly to another repository does not apply to it. The board moves to Code Review, and a Feature's drafts are marked ready, only after the last repository. A run that stops resumes at the first repository with no pull request.
 
-GitHub closes no issue from another repository's pull request, so the hub issue of such a Story stays open after the merge; agent-mux does not close it yet.
+GitHub closes no issue from another repository's pull request, so the hub issue of an item whose code is in a code repository stays open after the merge. agent-mux closes it when it reaches Done: `agent-mux project move <n> done` (and a repair to Done) on an open Story, Task or Bug with a `repo:<slug>` label that is not the hub closes the issue as completed and leaves a comment saying why. The confirmation on the screens says so before you answer. An item with no such label is GitHub's to close.
 
 ### A Task on its own
 
@@ -288,6 +329,8 @@ agent-mux project run <feature> --step qa-plan             write the plan, or au
 ```
 
 The plan (`qa-plan.md`, beside the Feature's spec) holds the scenarios `project qa` executes, each owned by one Story. The step needs the Feature's `spec.md` and `plan.md` on the default branch and at least one Story, and stops while `spec-wave:needs-human` or `spec-wave:critique-failed` is on the issue. It is a Feature's step: on a Story it names the Feature, and a Bug has no plan.
+
+**The `spec-wave:qa` label.** With the repository's Actions armed (`execution.mode` is `actions`, the default) the label is theirs to answer, and agent-mux waits for it. In local mode nothing else can answer it, so the label is the request: `agent-mux project run <n>` on an item that carries it runs this step, takes the label off whatever the outcome, and, when the step is refused, leaves the reason on the issue as the comment spec-wave writes for that refusal. `--dry-run` writes neither. `qa-trail plan` does the same for each labelled Feature.
 
 1. **A read-only session writes the scenarios** (flow `project-qa-plan`, agent `qa-analyst`) from the spec's acceptance criteria, the plan and the Feature's real Stories. It writes no file.
 2. **agent-mux renders and checks the file**: the marker and the scenario numbers are its own, every scenario names a Story of the Feature and has a `**Critério:**` and an `**Esperado:**`, and every Story has at least one scenario (one closed as not planned needs none). A plan that fails is not published.
@@ -346,12 +389,26 @@ When the targets end, the cycle's report is written: `docs/qa/<milestone>/cycle-
 
 `--only 12,15` limits a cycle to some Features. A copy of each cycle is kept on this machine, so the next cycle finds it before its pull request is merged.
 
-Not done: spec-wave runs each Feature in a container (`qa.lead.container`); here each runs in a worktree on this machine, so two Features that need the same port or database will collide: use `--parallel 1` then.
+**In containers.** By default each target runs in a worktree on this machine, so two Features that need the same port or database collide: use `--parallel 1`, or run them in containers as spec-wave does:
+
+```
+agent-mux project qa-trail run <milestone> --container                 the image of qa.lead.container.image
+agent-mux project qa-trail run <milestone> --image ghcr.io/acme/qa:1.4
+```
+
+Each target then gets one `docker run --rm` and one network of its own. The hub's checkout is mounted read-only at `/repo` and cloned inside, the real remote is put back so a push reaches GitHub, `qa.setup` of `.spec-wave.json` runs, then the target. What comes back is the 🧪 report on the issue, as always.
+
+- **The image is yours.** It must hold what runs inside: by default `agent-mux project qa <n>`, so a Linux build of agent-mux, a harness and `gh`. `--container-command "…"` names another command; the issue number and `--only` follow it.
+- **Credentials** travel in the environment, never on a command line: `gh`'s own token as `GITHUB_TOKEN` and `GH_TOKEN`, and each variable of `qa.lead.container.env`, with its value or, when it has none, this machine's. One with no value anywhere fails the preflight.
+- **The preflight** checks the container side in place of the harness here: that docker answers, that the image is here or can be pulled, and the credentials.
+- A target past `qa.lead.featureTimeoutMin` has its container removed. A cycle you interrupt may leave a network behind; the next container cycle removes the ones nothing uses.
+- The sessions of a containerized target are recorded in the container's own trace store, not in yours: they are not in the item's Trace tab.
 
 ### Before a milestone's documents
 
 ```
 agent-mux project preflight --milestone <M>              what there is to generate, and what would fail
+agent-mux project preflight --milestone <M> --generate   then run the next step of each Feature whose spec is to generate
 agent-mux project audit --milestone <M>                  the specs as a set
 agent-mux project audit --milestone <M> --critique       the same, plus one session that reads them against each other
 ```
@@ -393,14 +450,15 @@ The Milestones screen shows a milestone in five tabs (`←`/`→` or `1` to `5`)
 | Order | the execution order of each Feature's Stories | the last read of the Project |
 | QA trail | where each Feature stands for a cycle, what `Q` would start, and the last cycle's report | the last read, and the cycles kept on this machine and on the default branch |
 | Preflight | what `project preflight` prints | `gh` and this machine, read when the tab opens |
-| Audit | what `project audit` prints, without the set critique | the specs where they are; GitHub only for a `#N` the last read does not know |
+| Audit | what `project audit` prints, then the last set critique that ran on this machine, with its findings | the specs where they are; GitHub only for a `#N` the last read does not know; the critique kept under the runtime folder |
 
 The last three are read on a thread of their own, once per milestone, when the tab opens; `r` reads the open one again, and `Ctrl+R` (which reads the whole Project again) drops them all. The Preflight and Audit tabs judge the Project as it was last read, where the commands read GitHub first. Opening a tab writes nothing.
 
-Two keys start a command as a process of its own, each after a confirmation that says what will be written:
+Three keys start a command as a process of its own, each after a confirmation that says what will be written:
 
+- `S`: `project preflight --milestone <M> --generate`. The preflight is read again and, with no block, the next step of each Feature whose spec is to generate runs, one at a time. A spec waiting for its merge is never written again. With nothing to generate it starts nothing.
 - `Q`: `project qa-trail plan` while a Feature in QA has no released plan, and `project qa-trail run` once every one has. With no Feature in QA it starts nothing.
-- `C`: `project audit --milestone <M> --critique`, the set critique. Its findings are in the process's output file (the status line names it), and nothing is posted.
+- `C`: `project audit --milestone <M> --critique`, the set critique. Its findings are in the process's output file (the status line names it) and, once it ends, in the Audit tab (`r` reads the tab again). Nothing is posted.
 
 ### The fleet
 
@@ -416,7 +474,7 @@ agent-mux project cancel <n>                   back to Backlog; a run in progres
 
 - **A run is `agent-mux project run <n>`** as a process of its own: a Story's build, a Feature's stack, a Task or a Bug's fix, each with its review and its delivery. Bugs go first, then the oldest dispatch. Its output is in a file the card names.
 - **The lease.** Before a run starts, agent-mux takes the item's lease: a ref on the hub's remote (`refs/heads/spec-wave-agent/claims/<n>`) whose commit says who holds it (`<your login>@<host>`) and when it last beat. It is `spec-wave-agent`'s own protocol, so that daemon and another machine's agent-mux see it and stay off the item, and this machine stays off theirs. The runner writes a heartbeat every two minutes; a lease with none for ten minutes may be taken by someone else. If this machine's lease is taken, the run is stopped at once and the card is Blocked.
-- **How a run ends.** A pull request open: the card goes to Review. A failure: it is queued again, and Blocked after three, with what the run said last. A run that ends cleanly with no pull request (a dependency not ready, nothing to build) is Blocked at once, since running it again would end the same way.
+- **How a run ends.** A pull request open: the card goes to Review. A failure: it is queued again, and Blocked after three, with what the run said last. A run that fails after delivering part of its work (a Feature whose first Stories got their pull requests before a later one failed) is a **round**: it goes again with no failure counted, since the next run continues from what is delivered. A round that delivers nothing is a failure as before, and after eight rounds with work still pending the card is Blocked. The rounds are counted by the runner, so they start again from one when it restarts. A run that ends cleanly with no pull request (a dependency not ready, nothing to build) is Blocked at once, since running it again would end the same way.
 - **The Development screen** is the kanban: `fleet · WIP`, `fleet · Blocked` and `fleet · Review` over the rest of the screen, which is the Backlog. `d` dispatches the selected item and starts the runner on this machine if none is going; `x` takes a card back. A Blocked card is dispatched again with `d`, from zero failures.
 
 One runner works a Project on a machine at a time: a second `fleet run` only queues what it was given and leaves. Moving a card on GitHub's board dispatches nothing.
@@ -426,6 +484,8 @@ One runner works a Project on a machine at a time: a second `fleet run` only que
 - **A request addressed to you** (on by default). `agent-mux project dispatch <n> --to <login>` hands an item to another developer: it writes a comment on the issue with a marker, and the card on your side reads "waiting for `<login>`". Their `fleet run` reads the hub's new comments, and takes a request addressed to their login when its author may triage the repository. `project cancel <n>` takes the request back with a second comment.
 - **spec-wave's queue label** (off by default). With `label = true`, an open Feature, Story, Task or Bug that carries `spec-wave:dev-agent` and has no card is dispatched, if the login that added the label may triage the repository. It is off by default because a `spec-wave-agent` daemon on the same label would start too; the lease lets only one of them run the item, but the other's start is wasted.
 
+**Extra tracks.** spec-wave lets a repository declare more queues than the default one, in `devAgent.queues` of `.spec-wave.json`, so that several daemons work side by side. Each is a track here: `agent-mux project fleet run --queue <name>` is a second runner beside the default one, with its own cards and its own label, `spec-wave:<name>`, which it always reads. `agent-mux project dispatch <n> --queue <name>` puts a card on it, and the card says `track <name>`. A queue the file does not declare is refused, because `spec-wave update` removes a `spec-wave:` label it does not know. The default runner leaves another track's cards alone, and requests addressed to a login belong to the default track. `fleet status` lists each track's runner.
+
 **One branch for a Feature.** `delivery = "agent"` (or `--delivery agent` on `fleet run` and on `project run <feature>`) delivers a Feature the way spec-wave's daemon does: every Story is a checkpoint on one branch, `agent/issue-<n>`, each still reviewed before it is pushed, and the Feature gets one pull request after its last Story. That pull request names the Stories and closes nothing, since a merged Feature still has QA ahead. A Story that changes several repositories cannot be delivered this way.
 
 **Settings**, in agent-mux's `profiles.toml`; a flag of `fleet run` wins over them:
@@ -434,6 +494,7 @@ One runner works a Project on a machine at a time: a second `fleet run` only que
 [project.fleet]
 max_runs = 3              # runs at once
 max_failures = 3          # failed runs before a card is Blocked
+max_rounds = 8            # rounds a card may take while each delivers part of the work
 delivery = "pr-stack"     # or "agent": one branch and one pull request per Feature
 label = false             # take issues that carry queue_label
 queue_label = "spec-wave:dev-agent"
@@ -509,6 +570,21 @@ The same trace is shown in four more places:
 - **MCP.** `agent_mux_get_project_item` (`item`, and `hub` when the workspace is not the Project's) answers the report with its sessions grouped into runs, for a session or Heimdall. Three more tools answer from the cache, with no call to GitHub: `agent_mux_project_list` (`type`, `stage`, `milestone`, `all`), `agent_mux_project_item` (the card and the next step) and `agent_mux_project_next`.
 - **Langfuse.** With Langfuse configured, every turn of a step's session carries `session.id = <hub>#<n>` and the tags `project`, `project:<step>` and `milestone:<m>`, so a work item is one Langfuse session. After a build, a fix or a fix-pr finishes, agent-mux sends the item's **summary trace**: a span for the item and one per run (its sessions, tokens, cost and their trace ids). `agent-mux langfuse export-project <n> [--hub owner/repo] [--dry-run]` sends an item again, or for the first time when its steps ran with Langfuse off.
 
+### Letting the repository's Actions write the documents
+
+By default agent-mux's own flows run every step. A team whose spec-wave workflows are installed and armed can have them write the documents instead:
+
+```toml
+[project]
+engine = "actions"        # "own" is the default
+```
+
+or `--engine actions` on one `agent-mux project run`. Then a document step (a spec, a plan, a bug document, a decomposition draft, a QA plan, and the audit of a plan, a draft, a bug document or a QA plan) is started by **applying its trigger label** to the issue, as a person would on GitHub's site. agent-mux runs no session and publishes nothing for it: it follows the workflow run the label started, for up to 30 minutes (`--wait SECONDS`), and says how it ended. `--no-wait` only applies the label, and `--dry-run` only names it.
+
+- It needs `execution.mode` to be `actions` in `.spec-wave.json`: in local mode nothing answers a label, and the step is refused.
+- When no run starts within 90 seconds, or every run that starts is skipped, the workflows are not installed or do not listen for that label. The label is then still on the issue: remove it and run the step with `--engine own`.
+- A build, a fix, `fix-pr`, a merge, QA, a validation and the audit of a spec have no Action of their own and are agent-mux's in either setting.
+
 ## 5. The next step
 
 Every card ends with the item's next step and why. It is the answer spec-wave's own `run` gives for the same issue: the code is a port of its `nextStep`.
@@ -553,11 +629,13 @@ agent-mux project story review <n>
 agent-mux project triage accept <n> [--severity P]
 agent-mux project triage reject <n> --reason "…"
 agent-mux project triage duplicate <n> --of <original>
-agent-mux project edit <n> [--title "…"] [--priority P|none] [--milestone M|none] [--body-file F] [--yes]
+agent-mux project edit <n> [--title "…"] [--type T] [--priority P|none] [--area A|none] [--milestone M|none [--create-milestone]]
+                           [--assignee a,b|none] [--add-label x,y] [--remove-label z] [--body-file F] [--yes]
 agent-mux project advance [--yes]
 agent-mux project merge <n> [--yes] [--keep-branches] [--dry-run]
 agent-mux project workspace map|prepare --issue <n> [--json]
-agent-mux project dispatch <n> [--harness H] [--to <login>]
+agent-mux project decide <n> [--kind K] [--accept f,…] [--correct f,…] [--clear f,…] [--note "…"] [--guidance "…"|none] [--yes]
+agent-mux project dispatch <n> [--harness H] [--to <login>] [--queue Q]
 agent-mux project cancel <n>
 agent-mux project fleet status [--json]
 agent-mux project fleet run [--once] [--dispatch <n>] [--max-runs N] [--max-failures N] [--poll SECONDS] [--label] [--delivery pr-stack|agent]
@@ -565,7 +643,7 @@ agent-mux project qa <n> [--only a,b] [--severity P] [--harness H] [--dry-run]
 agent-mux project qa-trail plan <milestone> [--harness H] [--critic H] [--dry-run]
 agent-mux project qa-trail run <milestone> [--only f1,f2] [--max-cycles N] [--parallel N] [--harness H] [--dry-run]
 agent-mux project qa-trail report <milestone> [--cycle N] [--json]
-agent-mux project preflight --milestone <M> [--harness H] [--json]
+agent-mux project preflight --milestone <M> [--harness H] [--json] [--generate [--dry-run]]
 agent-mux project audit --milestone <M> [--critique] [--critic H] [--json] [--dry-run]
 agent-mux project insights [<n>] [--scope progress|tech|daily|brainstorm] [--topic "…"] [--harness H] [--dry-run]
 agent-mux project estimate <n> [--yes] [--discard] [--harness H] [--dry-run] [--json]
@@ -606,15 +684,10 @@ A read that fails never becomes a fact. A document whose listing failed is `unkn
 
 ## 9. Not built yet
 
-- Closing the hub issue of a cross-repository Story when it reaches Done, and a Bug or a Task across several repositories.
-- A container per Feature in the QA of a milestone.
-- On the Milestones screen: a key that generates a milestone's missing specs, and the set critique's findings in the Audit tab (they are in the command's output).
-- In the milestone's audit: the `decisoes_de_modelagem` check of `tech_context.yml`.
-- Starting the QA plan from the `spec-wave:qa` label, and the comments spec-wave leaves when the step is refused: the command prints the reason instead.
-- In the fleet: dispatching to a named developer from the screens (the command does it), the extra tracks of spec-wave's queue label (`devAgent.queues`), and rounds inside a run.
-- On the Observability screen: the time an item waited in Ready before its build started (agent-mux reads no history of the board), and the last failures with their reason.
-- Recording a Tech Leader's decision on a finding (`risk-accepted`).
-- Driving the repository's own Actions by trigger label instead of agent-mux's flows.
-- In an edit: an item's type, assignees, area and other labels, creating a milestone, and the `Prioridade` line of a description, which stays as it was written when the priority changes.
-- With the mouse: a dialog (forms, pickers and confirmations take only keys), and the keys in the footer.
-- From `project init`: spec-wave's workflow files and issue templates, the scaffold of `tech_context.yml`, registering a code repository in its hub's file, and `update`, `refresh`, `mode` and `uninstall` (use spec-wave's CLI for those).
+- In an Actions-engine step: following the workflow run on the screens (the process `r` starts prints it), and the `spec-wave:decompose-apply` and `spec-wave:ready` triggers.
+- A native port of spec-wave's `update`, `refresh`, `mode`, `uninstall` and `repo`: agent-mux runs spec-wave's own CLI for them, since they change files and settings it never changes itself.
+- Bringing an installed workflow that differs from the template up to date (`project files` says `differs` and leaves it).
+- In the fleet: a `project doctor` check that each declared track's label exists.
+- In a containerized QA cycle: the image itself (yours to build), and the sessions' traces on this machine.
+- For the time waited in Ready: anything from before agent-mux kept its own record of where it saw each item.
+- In the milestone's audit: forms of `decisoes_de_modelagem` that are not a plain YAML block (anchors, multi-line values).

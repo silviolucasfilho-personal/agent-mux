@@ -288,7 +288,7 @@ pub fn target_repo(hub_root: &Path, cfg: &ProjectConfig, item: &Item) -> Result<
         }),
         [slug] => repo_dir(hub_root, cfg, slug),
         many => Err(format!(
-            "#{} changes several repositories ({}): agent-mux does not build a cross-repository item yet",
+            "#{} changes several repositories ({}): this step works in one, and the item names no single one",
             item.number,
             many.join(", ")
         )),
@@ -326,8 +326,14 @@ impl Part {
     }
 }
 
-/// What a session of one repository of a cross-repository Story is told.
-pub fn part_note(repo: &str, part: &Part) -> String {
+/// What a session of one repository of a cross-repository item is told.
+/// `kind` names the item as the context does: a Story, a Task or a Bug.
+pub fn part_note(repo: &str, part: &Part, kind: BuildKind) -> String {
+    let this = match kind {
+        BuildKind::Story => "Esta Story",
+        BuildKind::Task => "Esta Task",
+        BuildKind::Bug => "Este Bug",
+    };
     let mut l = vec![
         format!(
             "## Repositório desta sessão: `{repo}` ({} de {})",
@@ -335,7 +341,7 @@ pub fn part_note(repo: &str, part: &Part) -> String {
         ),
         String::new(),
         format!(
-            "Esta Story toca {} repositórios: `{repo}`, {}. Cada um é implementado numa sessão própria, com o seu Pull Request.",
+            "{this} toca {} repositórios: `{repo}`, {}. Cada um é implementado numa sessão própria, com o seu Pull Request.",
             part.total,
             part.others
                 .iter()
@@ -1256,9 +1262,9 @@ impl<'a> Ctx<'a> {
         // a Story with no label of its own takes its repository from where
         // the label is: nowhere else, so a missing label is said, not guessed
         let (target, part) = match kind {
-            BuildKind::Story if item.repos.len() > 1 => {
+            _ if item.repos.len() > 1 => {
                 // one repository at a time, in the order of the labels: the
-                // next is the first with no pull request of this Story
+                // next is the first with no pull request of this item
                 let all = targets(&self.hub_root, self.cfg, item)?;
                 let has = |t: &RepoDir| {
                     item.pulls
@@ -1389,7 +1395,7 @@ impl<'a> Ctx<'a> {
                     comments: &comments,
                     spec,
                     plan,
-                    part: part.as_ref().map(|p| part_note(&repo, p)),
+                    part: part.as_ref().map(|p| part_note(&repo, p, kind)),
                 });
                 (context, tasks, criteria)
             }
@@ -1456,6 +1462,15 @@ impl<'a> Ctx<'a> {
                     BUG_CRITERIA.iter().map(|c| c.to_string()).collect(),
                 )
             }
+        };
+        // a Task or a Bug across repositories is told, at the end of its
+        // context, which repository this session is of (a Story's context
+        // carries the same section among its rules)
+        let context = match (&part, kind) {
+            (Some(p), BuildKind::Task | BuildKind::Bug) => {
+                format!("{}\n\n{}\n", context.trim_end(), part_note(&repo, p, kind))
+            }
+            _ => context,
         };
         let args = json!({
             "kind": kind.skill_kind(),
@@ -1983,7 +1998,7 @@ mod tests {
         assert!(
             target_repo(&hub, &c, &story)
                 .unwrap_err()
-                .contains("cross-repository")
+                .contains("changes several repositories")
         );
     }
 
@@ -2228,6 +2243,20 @@ mod tests {
         let d = decision(&story, &snap(vec![story.clone()]), false).unwrap();
         assert_eq!(d.blocked.unwrap().code, "pr-pending");
 
+        // a Task across repositories goes on the same way (a Bug takes the
+        // same gates once its triage makes it a development step)
+        {
+            let title = "[TASK] endpoint";
+            let mut it = staged(item(14, title, &[]), STAGE_DEVELOPMENT);
+            it.repos = vec!["api".into(), "web".into()];
+            it.pulls = vec![pull("acme/api", 41)];
+            let d = decision(&it, &snap(vec![it.clone()]), false).unwrap();
+            assert!(d.runnable(), "{title}: {d:?}");
+            it.pulls.push(pull("acme/web", 10));
+            let d = decision(&it, &snap(vec![it.clone()]), false).unwrap();
+            assert_eq!(d.blocked.unwrap().code, "pr-pending", "{title}");
+        }
+
         let part = Part {
             index: 2,
             total: 3,
@@ -2245,7 +2274,10 @@ mod tests {
             }
             .last()
         );
-        let note = part_note("acme/web", &part);
+        let note = part_note("acme/web", &part, BuildKind::Story);
+        assert!(
+            part_note("acme/web", &part, BuildKind::Bug).contains("Este Bug toca 3 repositórios")
+        );
         assert!(
             note.starts_with("## Repositório desta sessão: `acme/web` (2 de 3)"),
             "{note}"

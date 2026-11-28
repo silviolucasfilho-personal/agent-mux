@@ -394,3 +394,142 @@ fn a_target_that_leaves_no_report_is_an_aborted_execution() {
     assert!(out.contains("- qa 2 (execucao-abortada)"), "{out}");
     assert!(!out.contains("- qa 1"), "{out}");
 }
+
+#[test]
+fn with_container_each_target_runs_in_a_container_of_its_own() {
+    let f = fx(&[1, 2]);
+    // gh gives its token for the `gh` inside
+    let gh = std::fs::read_to_string(f.root.join("bin/gh")).unwrap();
+    script(
+        &f.root.join("bin/gh"),
+        &gh.replace(
+            "  *) echo \"unexpected",
+            "  \"auth token\") echo tok-secret ;;\n  *) echo \"unexpected",
+        ),
+    );
+    // a stand-in for docker: it records each call, and its `run` leaves
+    // the report the target would leave
+    script(
+        &f.root.join("bin/docker-standin"),
+        &format!(
+            r#"#!/bin/sh
+d='{}'
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ';')" >> "$d/docker-calls"
+case "$1" in
+  info) echo 29.0.0 ;;
+  run)
+    for last; do :; done
+    n=$(printf '%s\n' "$last" | tail -1 | sed 's/.*project qa \([0-9][0-9]*\).*/\1/')
+    printf '%s\n' "${{GH_TOKEN:-none}}" >> "$d/docker-env"
+    cp "$d/answer-$n.json" "$d/issue-$n.json" 2>/dev/null
+    ;;
+esac
+exit 0
+"#,
+            f.root.display()
+        ),
+    );
+    let run = |args: &[&str]| {
+        let path = format!(
+            "{}:{}",
+            f.root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-mux"))
+            .args(["project", "qa-trail"])
+            .args(args)
+            .arg("--cached")
+            .arg("--dir")
+            .arg(&f.hub)
+            .env("HOME", f.root.join("home"))
+            .env("PATH", path)
+            .env("AGENT_MUX_TRACE_DB", &f.db)
+            .env("AGENT_MUX_RUNTIME_DIR", f.root.join("runtime"))
+            .env("AGENT_MUX_PROJECT_EXE", f.root.join("run"))
+            .env("AGENT_MUX_DOCKER", f.root.join("bin/docker-standin"))
+            .current_dir(&f.hub)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    // the file names no image, and none was given
+    let (ok, out) = run(&["run", "3", "--container"]);
+    assert!(!ok && out.contains("--container needs an image"), "{out}");
+    assert!(lines(&f, "docker-calls").is_empty());
+
+    answer(&f, 1, 1, &[(1, Verdict::Pass)], &[]);
+    answer(&f, 2, 1, &[(1, Verdict::Pass)], &[]);
+    let (ok, out) = run(&["run", "3", "--image", "acme/qa:1"]);
+    assert!(ok, "{out}");
+    let calls = lines(&f, "docker-calls");
+    let runs: Vec<&String> = calls.iter().filter(|c| c.starts_with("run ")).collect();
+    assert_eq!(runs.len(), 2, "{calls:#?}");
+    for (n, call) in [
+        (1, runs.iter().find(|c| c.contains("project qa 1")).unwrap()),
+        (2, runs.iter().find(|c| c.contains("project qa 2")).unwrap()),
+    ] {
+        assert!(
+            call.starts_with(&format!("run --rm --name agent-mux-qa-{n}-c1-")),
+            "{call}"
+        );
+        assert!(
+            call.contains(&format!("-v {}:/repo:ro -w /", f.hub.display())),
+            "{call}"
+        );
+        assert!(
+            call.contains("-e GITHUB_TOKEN -e GH_TOKEN acme/qa:1 bash -lc set -euo pipefail"),
+            "{call}"
+        );
+        assert!(call.contains("git clone /repo /spec-wave-work"), "{call}");
+        assert!(
+            call.contains(&format!("agent-mux project qa {n}")),
+            "{call}"
+        );
+    }
+    // the token went by the environment, never on a command line
+    assert!(
+        calls.iter().all(|c| !c.contains("tok-secret")),
+        "{calls:#?}"
+    );
+    assert_eq!(lines(&f, "docker-env"), ["tok-secret", "tok-secret"]);
+    // a network per target, made and removed; the image was looked for
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("network create "))
+            .count(),
+        2
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("network rm "))
+            .count(),
+        2
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("image inspect acme/qa:1"))
+    );
+    // nothing ran on this machine
+    assert!(lines(&f, "runs").is_empty());
+    // and the cycle read the reports the containers left
+    let (ok, out) = run(&["report", "3"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("**Veredito da trilha:** liberada"), "{out}");
+    assert!(out.contains("🟢 2 pass"), "{out}");
+    // its preflight was the container's, not the host's harness
+    let (ok, out) = run(&["report", "3", "--json"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("backend docker acessível"), "{out}");
+    assert!(out.contains("imagem acme/qa:1"), "{out}");
+    assert!(!out.contains("harness claude"), "{out}");
+}

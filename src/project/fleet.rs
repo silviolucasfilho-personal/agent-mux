@@ -21,6 +21,98 @@ use serde::Serialize;
 
 /// The `target` of a dispatch this machine's fleet runs.
 pub const FLEET: &str = "fleet";
+
+/// The fleet's own queue: spec-wave's default track, `spec-wave:dev-agent`.
+pub const DEFAULT_QUEUE: &str = "dev-agent";
+
+/// Rounds a card may take before it is Blocked with work still pending
+/// (spec-wave-agent's `max_executor_rounds`).
+pub const MAX_ROUNDS: u32 = 8;
+
+/// The target of a card of a track: `fleet` for the default one,
+/// `fleet:<queue>` for an extra one, which a runner of its own takes.
+pub fn track_target(queue: &str) -> String {
+    match queue.trim() {
+        "" | DEFAULT_QUEUE => FLEET.to_string(),
+        q => format!("{FLEET}:{q}"),
+    }
+}
+
+/// The extra tracks of `.spec-wave.json` (`devAgent.queues`), as
+/// spec-wave's `queueLabels` reads them: strings, trimmed, the default
+/// one left out, none twice.
+pub fn queues(raw: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for q in raw
+        .pointer("/devAgent/queues")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+    {
+        if !q.is_empty() && q != DEFAULT_QUEUE && !out.iter().any(|x| x == q) {
+            out.push(q.to_string());
+        }
+    }
+    out
+}
+
+/// The label of a track: `spec-wave:<queue>`. A track that the file does
+/// not declare is refused, as spec-wave's `dev-agent --queue` refuses it:
+/// its label would be one `spec-wave update` removes.
+pub fn queue_label(declared: &[String], queue: &str) -> Result<String, String> {
+    let q = queue.trim();
+    if q.is_empty() || q == DEFAULT_QUEUE {
+        return Ok(format!("spec-wave:{DEFAULT_QUEUE}"));
+    }
+    if !declared.iter().any(|d| d == q) {
+        return Err(format!(
+            "the queue \"{q}\" is not in `devAgent.queues` of .spec-wave.json ({}): declare it there first, so its label is one spec-wave keeps",
+            if declared.is_empty() {
+                "it declares none".to_string()
+            } else {
+                format!("it declares: {}", declared.join(", "))
+            }
+        ));
+    }
+    Ok(format!("spec-wave:{q}"))
+}
+
+/// How much of an item is delivered: the pull requests, open or merged,
+/// of the item and of what is under it. A round that raises it made
+/// progress.
+pub fn progress(snap: &Snapshot, item: u64) -> usize {
+    let mut seen: Vec<u64> = vec![item];
+    let mut at = 0;
+    while at < seen.len() {
+        for c in snap.children_of(seen[at]) {
+            if !seen.contains(&c.number) {
+                seen.push(c.number);
+            }
+        }
+        at += 1;
+    }
+    seen.iter()
+        .filter_map(|n| snap.item(*n))
+        .map(|i| i.pulls.iter().filter(|p| p.open() || p.merged()).count())
+        .sum()
+}
+
+/// A round ended with work still pending and something delivered: the
+/// card waits for its next round, and no failure is counted.
+pub fn requeue(d: &mut Dispatch, round: u32, now_ns: i64) {
+    d.state = State::Queued;
+    d.reason = Some(format!(
+        "round {round} delivered part of it; the next continues"
+    ));
+    d.pid = None;
+    d.owner = None;
+    d.generation = None;
+    d.heartbeat_ns = None;
+    d.ended_ns = Some(now_ns);
+    d.updated_ns = now_ns;
+}
 /// Runs at once per Project (RFC-008's D6).
 pub const MAX_RUNS: usize = 3;
 /// Failed runs after which a card is Blocked.
@@ -146,7 +238,17 @@ impl Dispatch {
     /// Whether this machine's fleet runs it; else it was handed to the
     /// developer `target` names, whose own agent-mux takes it.
     pub fn for_fleet(&self) -> bool {
-        self.target == FLEET
+        self.track().is_some()
+    }
+
+    /// The track that runs it: the default one, or an extra one of
+    /// `devAgent.queues`. `None` for a card handed to a developer.
+    pub fn track(&self) -> Option<&str> {
+        if self.target == FLEET {
+            Some(DEFAULT_QUEUE)
+        } else {
+            self.target.strip_prefix("fleet:").filter(|q| !q.is_empty())
+        }
     }
 
     pub fn column(&self) -> Column {
@@ -158,8 +260,16 @@ impl Dispatch {
         }
     }
 
-    /// What a card says under its title.
+    /// What a card says under its title; a card of an extra track names it.
     pub fn line(&self, now_ns: i64) -> String {
+        let said = self.line_of_state(now_ns);
+        match self.track() {
+            Some(q) if q != DEFAULT_QUEUE => format!("{said} · track {q}"),
+            _ => said,
+        }
+    }
+
+    fn line_of_state(&self, now_ns: i64) -> String {
         let ago = |ns: Option<i64>| {
             ns.map(|t| {
                 let s = ((now_ns - t) / 1_000_000_000).max(0);
@@ -1018,5 +1128,58 @@ mod tests {
         assert_eq!(lines[0], "slots: 0/3");
         assert!(lines.iter().any(|l| l == "Blocked (1)"), "{lines:?}");
         assert!(status_lines(&[], None, 3, 0)[1].contains("every item is in Backlog"));
+    }
+
+    #[test]
+    fn a_track_is_a_declared_queue_with_its_own_label_and_target() {
+        let raw = serde_json::json!({"devAgent": {"queues": [" dev-agent-b ", "dev-agent", "", 7, "dev-agent-b", "c"]}});
+        let declared = queues(&raw);
+        assert_eq!(declared, ["dev-agent-b", "c"]);
+        assert!(queues(&serde_json::json!({})).is_empty());
+        assert_eq!(
+            queue_label(&declared, "dev-agent").unwrap(),
+            "spec-wave:dev-agent"
+        );
+        assert_eq!(queue_label(&declared, " c ").unwrap(), "spec-wave:c");
+        let e = queue_label(&declared, "zzz").unwrap_err();
+        assert!(
+            e.contains("is not in `devAgent.queues`") && e.contains("dev-agent-b, c"),
+            "{e}"
+        );
+        assert!(
+            queue_label(&[], "b")
+                .unwrap_err()
+                .contains("it declares none")
+        );
+
+        assert_eq!(track_target("dev-agent"), "fleet");
+        assert_eq!(track_target(""), "fleet");
+        assert_eq!(track_target("c"), "fleet:c");
+        let mut d = Dispatch::queued("acme/hub", 12, None, 0);
+        assert_eq!(d.track(), Some("dev-agent"));
+        assert!(!d.line(0).contains("track"));
+        d.target = track_target("c");
+        assert_eq!(d.track(), Some("c"));
+        assert!(d.for_fleet());
+        assert!(d.line(0).ends_with(" · track c"), "{}", d.line(0));
+        // a card handed to a person is on no track
+        d.target = "bia".into();
+        assert_eq!(d.track(), None);
+        assert!(!d.for_fleet());
+    }
+
+    #[test]
+    fn a_round_that_delivered_goes_again_with_no_failure() {
+        let mut d = Dispatch::queued("acme/hub", 12, None, 0);
+        d.state = State::Running;
+        d.pid = Some(1);
+        d.failures = 1;
+        requeue(&mut d, 2, 50);
+        assert_eq!((d.state, d.failures, d.pid), (State::Queued, 1, None));
+        assert!(
+            d.line(60).contains("round 2 delivered part of it"),
+            "{}",
+            d.line(60)
+        );
     }
 }

@@ -441,4 +441,96 @@ fn a_set_that_closes_passes_and_the_critique_reads_every_spec() {
         assert!(document.contains(title), "{document}");
     }
     only_reads(&f);
+
+    // the last critique is kept for the Audit tab of the Milestones screen
+    let kept = walk(&f.root)
+        .into_iter()
+        .find(|p| p.ends_with("audits/acme-hub-m3-critique.json"))
+        .expect("the critique was kept");
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(kept).unwrap()).unwrap();
+    assert_eq!(kept["specs"], 3);
+    assert_eq!(kept["findings"], 1);
+    assert!(
+        kept["markdown"].as_str().unwrap().contains("**#1 × #2**"),
+        "{kept}"
+    );
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() && !p.ends_with(".git") {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn generate_runs_the_next_step_of_each_feature_whose_spec_is_missing() {
+    let f = fx(CLOSED, CLOSED);
+    // a stand-in for this binary: it records what it was asked
+    script(
+        &f.root.join("step"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit ${{STEP_EXIT:-0}}\n",
+            f.root.join("steps").display()
+        ),
+    );
+    let run = |extra: &[&str], exit: &str| {
+        let path = format!(
+            "{}:{}",
+            f.root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-mux"))
+            .args(["project", "preflight", "--milestone", "v1.2", "--generate"])
+            .args(extra)
+            .arg("--cached")
+            .arg("--dir")
+            .arg(&f.hub)
+            .env("HOME", f.root.join("home"))
+            .env("PATH", path)
+            .env("AGENT_MUX_TRACE_DB", &f.db)
+            .env("AGENT_MUX_RUNTIME_DIR", f.root.join("runtime"))
+            .env("AGENT_MUX_LIBRARY_DIR", f.root.join("library"))
+            .env("AGENT_MUX_MEMORY_FEED", "off")
+            .env("AGENT_MUX_PROJECT_EXE", f.root.join("step"))
+            .env("STEP_EXIT", exit)
+            .current_dir(&f.hub)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let steps = || std::fs::read_to_string(f.root.join("steps")).unwrap_or_default();
+
+    let (ok, out) = run(&["--dry-run"], "0");
+    assert!(ok, "{out}");
+    assert!(out.contains("would run `agent-mux project run 4`"), "{out}");
+    assert!(steps().is_empty());
+
+    // only #4: #3's spec waits for its merge and is never written again
+    let (ok, out) = run(&["--harness", "codex"], "0");
+    assert!(ok, "{out}");
+    assert!(out.contains("1/1 spec step(s) ended well"), "{out}");
+    let asked = steps();
+    assert_eq!(asked.lines().count(), 1, "{asked}");
+    assert!(asked.starts_with("project run 4 --dir "), "{asked}");
+    assert!(asked.trim_end().ends_with("--harness codex"), "{asked}");
+
+    // a step that fails is said, and the command fails
+    let (ok, out) = run(&[], "3");
+    assert!(!ok, "{out}");
+    assert!(out.contains("! #4: the step ended with"), "{out}");
+    only_reads(&f);
 }

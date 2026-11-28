@@ -2073,3 +2073,335 @@ ends in a move the keyboard already made.
   key.
 - **Not built:** clicks inside a dialog, and clickable keys in the
   footer.
+
+## 42. After the phases: the rest of the list, as built
+
+What the guide's "Not built yet" still held after §41, one part at a
+time. Each part keeps the rules of the phases: a plan reads and a write
+waits for the operator's word.
+
+### 42.1 The last failures (Observability)
+
+`tracing::project_report::run_failures` reads the workflow runs the
+window's sessions belong to (`ProjectLaunch.run`) and keeps those whose
+status is `failed`, `cancelled` or `budget-exhausted`, newest first;
+`observability_lines` takes them as a parameter and prints "Last
+failures (n)": the item, the step, the status, how long ago, the run,
+and under it the first line of the run's own reason. A window that
+holds none of those runs prints nothing.
+
+### 42.2 The Milestones screen: the missing specs, and the critique's findings
+
+- `project preflight --milestone M --generate` (`cli::generate_specs`):
+  after a preflight with no block, `agent-mux project run <n>` for each
+  Feature of `inventory.gerar`, one child process at a time
+  (`AGENT_MUX_PROJECT_EXE` in tests), `--harness` and `--critic` passed
+  on. A step that fails does not stop the next; the command then exits
+  1 and names it. `--dry-run` only says what would run. `S` on a
+  milestone's row starts it after a confirmation, and says so when no
+  Feature lacks its spec.
+- The set critique is kept: `audit::keep_critique` writes
+  `<scratch>/audits/<hub>-m<number>-critique.json` (`KeptCritique`: when,
+  the model, how many specs, how many findings, the comment as printed)
+  when `project audit --critique` ends, and the Audit tab appends
+  `audit::kept_critique_lines` to what it reads, or a line that says
+  none ran. Nothing is posted, as before.
+
+### 42.3 Dispatch to a named developer, from the screen
+
+`T` on the Development screen asks for a GitHub login
+(`TextFor::DispatchTo`), refuses what is not one, and after a
+confirmation starts `project dispatch <n> --to <login>`, the command
+that already wrote the request. A card that is dispatched and not
+Blocked is refused, as `d` refuses it.
+
+### 42.4 The mouse in dialogs and on the footer
+
+The frame also records its targets (`app::project::Hot` in
+`ProjectView.hot`): each key of the footer and of a dialog's line of
+keys with its label (`ui::project::key_spots`, `hint_key`), each option
+of a picker, each field of a form. A click on a key answers
+`Outcome::Key`, which `App::project_outcome` presses through
+`App::handle_key`, so the registry sees it as it sees the keyboard's.
+A click on an option chooses it, and on the chosen one is `Enter`; a
+click on a field goes to it; the wheel moves a picker. A dialog whose
+lines wrap records no target, and the footer records none while a
+dialog is open.
+
+### 42.5 The rest of an edit
+
+`project::edit` (§39) gains, with the same plan-then-write shape:
+
+- `--type T`: the title's tag, the type label (the new one added before
+  an old one goes) and the board's `Work Item Type`. Nothing else
+  moves; the plan warns about the stage and the hierarchy.
+- `--assignee a,b|none`: the whole list, written as one
+  `gh issue edit --add-assignee … --remove-assignee …`.
+- `--area A|none`: the board's `Area` field.
+- `--add-label`, `--remove-label`: by name. A type tag and a priority
+  are refused; a `spec-wave:` label is a warning.
+- `--create-milestone`: a milestone named by a title nobody has is
+  created (`write::create_milestone`) before the issue is put in it.
+  Without the flag the refusal names it.
+- The `- **Prioridade:**` and `- **Área:**` lines of the description
+  follow the priority and the area (`edit::set_meta_line`), read from
+  GitHub at that moment; a line is never added.
+
+The form (`EditForm::FIELDS`) has eight fields: title, type, priority,
+area, milestone (its last choice is a new one), the new one's name,
+assignees and labels (`name` adds, `-name` removes).
+
+### 42.6 A person's decisions on findings (`risk-accepted`)
+
+The port of spec-wave's "Decisões do Tech Leader sobre os findings"
+(`lib/critique.mjs`; its UI's Technical review writes the comment).
+
+- `project::critique` gains `Decision`, `Decisions`,
+  `render_decisions_comment` (the 🧭 comment: the marker
+  `<!-- spec-wave:critique-decisions kind=K -->`, the lists a person
+  reads, and the block ` ```json spec-wave:decisions ` the next round
+  reads, key for key), `parse_decisions` (the last comment of the kind
+  wins whole; a block that does not parse is no decision),
+  `apply_decisions` (`blocking`: grave with no decision; `accepted`;
+  `asserted`), `render_risk_accepted` and `decisions_for_prompt`. A
+  test freezes the three texts as spec-wave's code renders them.
+- A critique job carries the decisions in force
+  (`run::CritiqueJob.decisions`) and gives them to the session as
+  `args.decisions`, read last (`wf-project-critique`).
+  `Ctx::finish_critique` counts only the blocking findings: an accepted
+  one adds `spec-wave:risk-accepted` and the ⚠️ comment, and a critique
+  whose grave findings were all decided is clean.
+- `project::decide` is the verb: `plan` (pure, over the issue's
+  comments) resolves each finding by fingerprint or a prefix of four or
+  more characters against the block of the last 🔎 comment
+  (`critique::last_findings`), merges the ask into the decisions in
+  force, and refuses a finding named twice or not at all;
+  `Ops::decide_write` writes the one comment, signed with gh's login
+  when it answers. No label changes there: spec-wave's UI changes none
+  either.
+- `agent-mux project decide <n>` lists with nothing asked and writes on
+  `--yes`. `V` on the screens reads the findings on a thread
+  (`App::project_load_decide`) and opens `Modal::Decide`
+  (`DecideForm`), which ends in the usual confirmation as `Op::Decide`.
+
+### 42.7 The QA plan from its label, and the refusals' comments
+
+§6.1 stands: with the Actions armed, a trigger label is the Action's.
+In `execution.mode = "local"` nothing else answers `spec-wave:qa`, so
+`project run <n>` on an item that carries it (with no `--step`, or
+`--step qa-plan`) takes it as the request (`cli::cmd_run`,
+`asked_by_label`): the step runs, the label is removed whatever the
+answer, as spec-wave's step removes it, and a refusal is also written
+on the issue. `--dry-run` writes neither. `qa-trail plan` in local mode
+counts a labelled Feature as one to generate.
+
+Each refusal of `Ctx::qa_plan_checked` is a `run::Refusal`: the reason
+for the operator, and spec-wave's comment for the same case
+(`generate-qa-plan.mjs`): a Story (with the Feature above it), a Bug,
+another type, `needs-human` or `critique-failed`, a spec or plan that
+waits for its merge (`awaitingMergeBlock`'s two texts), a missing spec
+or plan (both named), a Feature with no Story, a plan that does not
+parse, and one that fails the validation. A failure with no text of its
+own gets spec-wave's general one. Where spec-wave names its own command
+the comment names agent-mux's, and it links no blob.
+
+- **Not covered by a test as a process:** the label's path through
+  `cmd_run` (the refusals and their texts are unit tests).
+
+### 42.8 Modelling decisions nobody creates (the audit)
+
+The port of spec-wave's `unownedDecisions`: `audit::unowned_decisions`
+reads the `decisoes_de_modelagem` section of the hub's
+`.github/config/tech_context.yml` and lists each entry with no
+`criada_por:` (`sem-campo`) or with `SEM DONO` (`sem-dono`), named by
+its `recurso`, `nome`, `tabela`, its key or its position. `cli::audit_read`
+fills `Audit.sem_dono` (`semDono` in the JSON) and `audit_verdict` adds
+one warning per entry, never a problem. A file or a section that is not
+there reports nothing.
+
+agent-mux has no YAML reader, so the section is read as written in a
+block: a list of maps (keys under `- recurso: …`, or `- {…}` on one
+line) or a map of maps. Other YAML forms of the same section (anchors,
+a flow sequence on one line, a multi-line scalar) are not read, where
+spec-wave's `js-yaml` reads them; an entry that is not read is not
+reported.
+
+### 42.9 The fleet: extra tracks and rounds
+
+- **Tracks.** `fleet::queues` reads `devAgent.queues` as spec-wave's
+  `queueLabels` does, and `fleet::queue_label` gives a track its label,
+  `spec-wave:<queue>`, refusing one the file does not declare. A card of
+  an extra track has `target = "fleet:<queue>"` (`track_target`,
+  `Dispatch::track`), so the table needed no column. `fleet run --queue
+  Q` holds a pid file of its own (`project-fleet-<hub>-<Q>`), reads its
+  label whatever `label` says, takes no request addressed to a login,
+  and gives the dispatcher only its own track's cards; the default
+  runner drops the cards of every `fleet:*` target. `project dispatch
+  <n> --queue Q` and `fleet run --dispatch <n> --queue Q` make such a
+  card, and `--to` with `--queue` is refused.
+- **Rounds.** spec-wave-agent relaunches its executor while a round
+  ends with no completion marker and with new commits. Here a run is
+  `project run <n>`, which ends when it delivered or failed, so a round
+  is a run that failed with more delivered than when it started:
+  `fleet::progress` counts the pull requests, open or merged, of the
+  item and of what is under it, before the run (from the snapshot) and
+  after it (the item and its children read again). Such a run is put
+  back in the queue by `fleet::requeue` with no failure counted; one
+  that delivered nothing is settled as before; and at `max_rounds`
+  (`[project.fleet]`, `--max-rounds`, 8) the card is Blocked with work
+  still pending. The count is the runner's, in memory.
+- **Not built:** a check in `project doctor` that each declared track's
+  label exists, and creating those labels in `project init` (a new file
+  declares no track).
+
+`tests/it/project_fleet.rs` runs a track's runner beside the default
+one, and rounds to a failure and to the ceiling, as processes.
+
+### 42.10 Across repositories: the close at Done, and Bugs and Tasks
+
+- **The close (§7.3).** `ops::closes_at_done` (pure) names the items
+  agent-mux closes: an open Story, Task or Bug with a `repo:<slug>` label
+  that resolves to a repository other than the hub, since a pull
+  request there closes no issue of the hub. One code repository is
+  enough: the rule is about where the pull request is, not how many
+  there are. `Ops::move_item` and `Ops::repair_stage` call
+  `close_at_done` after a move to Done: `write::close` as `completed`,
+  then a comment that says why. It is best effort and said in the
+  report; the move's confirmation on the screens names it. spec-wave
+  has no such step, so the comment's words are agent-mux's.
+- **A Bug or a Task with several labels** is built as a Story is: the
+  part of `Ctx::build_plan` that picks the next repository with no pull
+  request applies to every kind, `part_note` names the item (`Esta
+  Story`, `Esta Task`, `Este Bug`), and a Task's or a Bug's context
+  gets that section at its end. `target_repo`, which `fix-pr` uses,
+  still refuses an item that names several.
+- **Not covered by a test:** the plan of a Bug or a Task across two
+  real checkouts; the gate (`decision`) and the delivery
+  (`build_finish` by part) are.
+
+### 42.11 The time an item waited in Ready
+
+GitHub keeps no history of a board's custom field, so agent-mux keeps
+its own. Schema v32 adds `project_stage_seen (hub, item, stage,
+first_ns, last_ns)`: `store::save` records, for every item with a
+stage, the first read that saw it there and moves the last
+(`store::first_seen` reads a stage). It is what this machine saw, as
+often as it read the Project.
+
+`project_report::extra` reads the Ready sightings (with the failed
+runs, as `Extra`, which `observability_lines` now takes), and
+`ready_wait_lines` prints "Waited in Ready": for each item, from its
+first sighting in Ready to the first session of its `build` or `fix`,
+with the median, the mean, the longest and the five longest. An item
+whose build started before it was ever seen in Ready is left out, and
+so is one with no build. The time is as fine as the reads were
+frequent, and it starts at the first read after this version, since
+nothing was kept before.
+
+### 42.12 The repository's Actions as the engine (§6.1)
+
+`[project] engine = "actions"`, or `--engine actions` on `project run`
+(`project::actions::Engine`). When the planned step has a trigger of
+its own (`actions::trigger_of`: a generated spec, plan, bug document,
+decomposition draft or QA plan; the audit of a plan by
+`spec-wave:critique`, and of a draft, a bug document or a QA plan by
+the label of its document), `cli::run_by_action` runs it:
+
+1. refuses when `execution.mode` is `local`;
+2. reads the hub's last runs started by an issue event (`gh run list
+   --event issues`, `actions::runs`), so the label's own are told from
+   them;
+3. applies the label (`write::add_label`), the one thing it writes;
+4. follows the new runs (`actions::follow`): up to 90 s for one to
+   appear and `--wait` seconds (1800) for all to end. spec-wave's
+   workflows all listen for `issues: labeled` and skip a label that is
+   not theirs, so `actions::verdict` judges the runs that were not
+   skipped: all `success` passes, any other conclusion fails, none
+   appearing or all skipped says the workflows are not there.
+
+No session runs, and the document, its pull request and the comments
+are the Action's. Steps with no trigger (a build, a fix, `fix-pr`, a
+validation, the audit of a spec, an apply) stay agent-mux's.
+
+- **Not built:** following the run on the screens other than through
+  the output of the process `r` starts; `gh run watch`; applying
+  `spec-wave:decompose-apply` and `spec-wave:ready`.
+- **Not covered by a test as a process:** `run_by_action` (the label's
+  choice, the reading of runs and the verdict are unit tests).
+
+### 42.13 The rest of `init`
+
+- **spec-wave's files** (`project::files`). The templates of
+  spec-wave-cli 1.7.6 are compiled in from
+  `src/project/spec_wave_templates/` (copied from its
+  `src/templates/`; `{{CLI_VERSION}}` is filled with `init::CLI_VERSION`,
+  as its `renderTemplate` does). `files::wanted` is its `repoFilesFor`:
+  a hub gets the two issue templates and the ten workflows of
+  `WORKFLOW_FILES`, in that order, a code repository the two
+  dispatchers, and a hub the scaffold of `tech_context.yml`.
+  `files::plan` reads the checkout (`write`, `there`, `differs`,
+  `kept`) and `files::write` creates only an absent file
+  (`create_new`). `project init` writes the scaffold by default
+  (`--no-tech-context`) and the rest with `--workflows`;
+  `project files` does the same later, in a repository that has the
+  file. **Different from spec-wave:** the files are written in the
+  checkout, not committed through the API, and one that differs is
+  left, where spec-wave's `init` replaces a workflow.
+- **spec-wave's own commands** (`cli::cmd_spec_wave`): `project
+  update|refresh|mode|uninstall|repo …` and `project spec-wave …` run
+  spec-wave's CLI in the folder of the file, with the terminal handed
+  over and its exit code kept. Each changes something the design says
+  agent-mux never changes (an existing `.spec-wave.json`, the installed
+  workflows, the `Etapa` options, the repository variable, the labels
+  it would remove), so they are run, not ported: the file is still
+  written only by spec-wave's serializer. The CLI is
+  `$AGENT_MUX_SPEC_WAVE`, else `spec-wave` on `PATH`, else `npx --yes
+  @spec-wave/cli@<the file's version>`. Registering a code repository
+  in its hub's file is `project repo link`, by that path.
+- **Not built:** a native port of those five commands, and updating an
+  installed workflow that differs.
+
+### 42.14 A container per target (the QA of a milestone)
+
+The container runner §17 left for later: `project::container`, the port
+of spec-wave's `DockerBackend` and `containerScript`
+(`lib/qa-lead-backend.mjs`). It is opt-in: `qa-trail run --container`
+(the image of `qa.lead.container.image`) or `--image I`. Without the
+flag a cycle runs in worktrees as before, whatever the file says, since
+a team's image was built for spec-wave's CLI and may not hold agent-mux.
+
+- `container::spec` reads `qa.lead.container.image`, `.env` and
+  `qa.setup`; `container::environment` is `resolveContainerEnv`: `gh
+  auth token` as `GITHUB_TOKEN` and `GH_TOKEN`, then each declared
+  variable with its value or the host's.
+- `container::script` is `containerScript` with the target's command in
+  place of `npx @spec-wave/cli qa`: `agent-mux project qa <n> [--only
+  …]` by default, `--container-command` for another.
+- `container::run` makes a network, runs `docker run --rm --name
+  agent-mux-qa-<n>-c<cycle>-<pid> --network … -v <hub>:/repo:ro -w / -e
+  NAME… <image> bash -lc <script>` with the values in the client's
+  environment, removes the container by name when
+  `featureTimeoutMin` passes, and removes the network.
+- The cycle's preflight (`cli::cmd_qa_trail`) replaces the host's
+  harness check by the three of spec-wave's: the daemon, the image,
+  the credentials.
+- **Different from spec-wave:** no signal handler removes the
+  containers of an interrupted cycle (a Ctrl+C reaches each `docker
+  run`, which stops its container; a network left behind is swept by
+  the next container cycle, `container::sweep_networks`); the `sandbox`
+  backend is not there, as it is not in spec-wave.
+- **Not built:** an image; the sessions of a containerized target in
+  this machine's trace store.
+
+`tests/it/project_trail.rs` runs a cycle with a stand-in for docker and
+asserts the arguments of each run, that the token is never among them,
+and that the reports the containers left were read.
+
+### 42.15 What is left
+
+The guide's §9 lists it: the two Actions triggers and the run on the
+screens (§42.12), a native port of spec-wave's five commands and
+updating a workflow that differs (§42.13), a doctor check for the
+tracks' labels (§42.9), the image and the traces of a containerized
+cycle (§42.14), the history from before v32 (§42.11), and the YAML
+forms the audit does not read (§42.8).

@@ -316,6 +316,56 @@ pub fn patch_issue(
     gh(tools, cfg.root(), &refs, "gh api (edit issue)").map(|_| ())
 }
 
+/// Creates an open milestone and answers its number.
+/// `POST /repos/{owner}/{repo}/milestones` with `title` (probed with
+/// `gh api --help` on 2026-11-28: `-f` sends a string field).
+pub fn create_milestone(tools: &Tools, cfg: &ProjectConfig, title: &str) -> Result<u64, String> {
+    let what = "gh api (create milestone)";
+    let out = gh(
+        tools,
+        cfg.root(),
+        &[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{}/milestones", cfg.hub_repo().slug()),
+            "-f",
+            &format!("title={title}"),
+        ],
+        what,
+    )?;
+    serde_json::from_str::<serde_json::Value>(&out)
+        .ok()
+        .and_then(|v| v.get("number").and_then(serde_json::Value::as_u64))
+        .ok_or_else(|| format!("{what}: the answer names no milestone number"))
+}
+
+/// Adds and removes assignees in one call. Probed with
+/// `gh issue edit --help` on 2026-11-28: `--add-assignee` and
+/// `--remove-assignee` each take logins separated by commas.
+pub fn set_assignees(
+    tools: &Tools,
+    cfg: &ProjectConfig,
+    number: u64,
+    add: &[String],
+    remove: &[String],
+) -> Result<(), String> {
+    let slug = cfg.hub_repo().slug();
+    let n = number.to_string();
+    let (plus, minus) = (add.join(","), remove.join(","));
+    let mut args = vec!["issue", "edit", n.as_str(), "-R", slug.as_str()];
+    if !add.is_empty() {
+        args.extend(["--add-assignee", plus.as_str()]);
+    }
+    if !remove.is_empty() {
+        args.extend(["--remove-assignee", minus.as_str()]);
+    }
+    if args.len() == 5 {
+        return Ok(());
+    }
+    gh(tools, cfg.root(), &args, "gh issue edit (assignees)").map(|_| ())
+}
+
 /// GitHub's database id of an issue.
 pub fn issue_id(tools: &Tools, cfg: &ProjectConfig, number: u64) -> Result<u64, String> {
     let what = "gh api (issue id)";

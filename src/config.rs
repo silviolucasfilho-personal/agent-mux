@@ -293,6 +293,10 @@ pub struct FactoryConfig {
 pub struct ProjectsConfig {
     /// `[project.fleet]`.
     pub fleet: Option<FleetConfig>,
+    /// Who runs a document step: `own` (default: agent-mux's flows) or
+    /// `actions` (the repository's spec-wave workflows, started by their
+    /// trigger label).
+    pub engine: Option<String>,
 }
 
 /// `[project.fleet]` in the settings file: the fleet of a Project.
@@ -302,6 +306,9 @@ pub struct FleetConfig {
     pub max_runs: Option<usize>,
     /// Failed runs after which a card is Blocked (default 3).
     pub max_failures: Option<u32>,
+    /// Rounds a card may take while each delivers part of the work
+    /// (default 8).
+    pub max_rounds: Option<u32>,
     /// How a Feature is delivered: `pr-stack` (default: one pull request
     /// per Story) or `agent` (one branch and one pull request for the
     /// Feature, as spec-wave's daemon does).
@@ -321,6 +328,7 @@ pub struct FleetConfig {
 pub struct FleetSettings {
     pub max_runs: usize,
     pub max_failures: u32,
+    pub max_rounds: u32,
     /// One branch and one pull request for a whole Feature.
     pub agent_delivery: bool,
     pub label: bool,
@@ -333,6 +341,7 @@ impl Default for FleetSettings {
         FleetSettings {
             max_runs: 3,
             max_failures: 3,
+            max_rounds: 8,
             agent_delivery: false,
             label: false,
             queue_label: "spec-wave:dev-agent".into(),
@@ -353,6 +362,9 @@ pub fn resolve_fleet(cfg: Option<&ProjectsConfig>) -> Result<FleetSettings, Stri
     }
     if let Some(n) = c.max_failures.filter(|n| *n > 0) {
         s.max_failures = n;
+    }
+    if let Some(n) = c.max_rounds.filter(|n| *n > 0) {
+        s.max_rounds = n;
     }
     match c.delivery.as_deref().map(str::trim) {
         None | Some("") | Some("pr-stack") => {}

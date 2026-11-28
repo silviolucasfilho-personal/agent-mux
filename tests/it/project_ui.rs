@@ -755,8 +755,11 @@ fn an_edit_is_confirmed_then_written_through_the_apps_own_keys() {
     for c in " de hoje".chars() {
         f.app.handle_key(&key(KeyCode::Char(c)), now);
     }
+    // title, type, priority, area, milestone
+    f.app.handle_key(&key(KeyCode::Tab), now);
     f.app.handle_key(&key(KeyCode::Tab), now);
     f.app.handle_key(&key(KeyCode::Right), now);
+    f.app.handle_key(&key(KeyCode::Tab), now);
     f.app.handle_key(&key(KeyCode::Tab), now);
     f.app.handle_key(&key(KeyCode::Right), now);
     f.app.handle_key(&key(KeyCode::Enter), now);
@@ -933,6 +936,43 @@ fn the_mouse_browses_the_screens_and_asks_github_for_nothing() {
     let row = line_of(&f.app, "#1 ");
     mouse(&mut f.app, left, row);
     assert!(view(&f.app).item.is_none());
+
+    // a key of the footer is pressed through the app's key path, where
+    // the registry sees it first; then a key of the dialog it opened
+    let spot = |app: &App, needle: &str| {
+        let text = render(app);
+        text.lines()
+            .enumerate()
+            .find_map(|(y, l)| {
+                let at = l.find(needle)?;
+                Some((l[..at].chars().count() as u16, y as u16))
+            })
+            .unwrap_or_else(|| panic!("{needle:?} is not drawn:\n{text}"))
+    };
+    let press = |app: &mut App, at: (u16, u16)| {
+        app.handle_mouse(
+            MouseEvent {
+                kind: left,
+                column: at.0,
+                row: at.1,
+                modifiers: KeyModifiers::NONE,
+            },
+            now,
+        )
+    };
+    let at = spot(&f.app, "n new");
+    press(&mut f.app, at);
+    assert!(
+        matches!(
+            view(&f.app).modal,
+            Some(agent_mux::app::project::Modal::New(_))
+        ),
+        "{:?}",
+        f.app.notice
+    );
+    let at = spot(&f.app, "Esc cancel");
+    press(&mut f.app, at);
+    assert!(view(&f.app).modal.is_none());
 
     let after = std::fs::read_to_string(&f.calls).unwrap().lines().count();
     assert_eq!(after, before, "browsing with the mouse called gh");

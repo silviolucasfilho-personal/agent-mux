@@ -4,8 +4,8 @@
 
 use super::flow::{dim, head, hints, key_style};
 use crate::app::project::{
-    Drawn, Focus, ITEM_TABS, Modal, ProjectView, Row, Screen, TAB_AUDIT, TAB_PREFLIGHT, TAB_TRACE,
-    TAB_TRAIL, milestone_features, needs_you,
+    DecideForm, Drawn, EditForm, Focus, Hot, ITEM_TABS, Modal, ProjectView, Row, Screen, TAB_AUDIT,
+    TAB_PREFLIGHT, TAB_TRACE, TAB_TRAIL, milestone_features, needs_you,
 };
 use crate::project::contract::*;
 use crate::project::doctor::Status;
@@ -54,6 +54,7 @@ fn block(title: String, focused: bool) -> Block<'static> {
 pub fn draw(f: &mut Frame, area: Rect, v: &ProjectView) {
     f.render_widget(Clear, area);
     v.drawn.set(Drawn::default());
+    v.hot.borrow_mut().clear();
     let [body, input, foot] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(if v.filtering { 1 } else { 0 }),
@@ -89,7 +90,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &ProjectView) {
     }
     draw_foot(f, foot, v);
     if let Some(modal) = &v.modal {
-        draw_modal(f, body, modal);
+        draw_modal(f, body, v, modal);
     }
 }
 
@@ -1031,8 +1032,38 @@ fn trace_tab(v: &ProjectView, number: u64, cursor: usize) -> Vec<Line<'static>> 
     lines
 }
 
+/// Where the keys of a line of hints are, for a click: each key with its
+/// label, on the row `y` from column `x`, no further than `right`.
+fn key_spots(line: &Line, x: u16, y: u16, right: u16) -> Vec<(Rect, Hot)> {
+    let mut out = Vec::new();
+    let mut at = x;
+    let mut spans = line.spans.iter().peekable();
+    while let Some(span) = spans.next() {
+        let width = span.width() as u16;
+        if let Some(key) = crate::app::project::hint_key(span.content.as_ref()) {
+            let label = spans
+                .peek()
+                .map_or(0, |l| l.content.trim_end().chars().count() as u16);
+            let end = (at + width + label).min(right);
+            if end > at {
+                out.push((Rect::new(at, y, end - at, 1), Hot::Key(key)));
+            }
+        }
+        at = at.saturating_add(width);
+    }
+    out
+}
+
 /// A dialog over the middle of the screen.
-fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal) {
+fn draw_modal(f: &mut Frame, area: Rect, v: &ProjectView, modal: &Modal) {
+    // the lines a click acts on: an option of a picker, a field of a form
+    let rows: Vec<Hot> = match modal {
+        Modal::Pick { options, .. } => (0..options.len()).map(Hot::PickRow).collect(),
+        Modal::New(_) => (0..4).map(Hot::Field).collect(),
+        Modal::Edit(_) => (0..EditForm::FIELDS.len()).map(Hot::Field).collect(),
+        Modal::Decide(form) => (0..form.findings.len() + 2).map(Hot::Field).collect(),
+        _ => Vec::new(),
+    };
     let (title, mut lines, hint): (String, Vec<Line>, Line) = match modal {
         Modal::Pick {
             title,
@@ -1146,12 +1177,22 @@ fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal) {
                 .get(form.milestone)
                 .cloned()
                 .unwrap_or_else(|| "none".to_string());
+            let name = |i: usize| EditForm::FIELDS[i];
             (
                 format!(" Edit #{} ", form.number),
                 vec![
-                    field(0, "title", form.title.clone(), false),
-                    field(1, "priority", priority.to_string(), true),
-                    field(2, "milestone", milestone, true),
+                    field(0, name(0), form.title.clone(), false),
+                    field(1, name(1), form.type_name(), true),
+                    field(2, name(2), priority.to_string(), true),
+                    field(3, name(3), EditForm::area_name(form.area).to_string(), true),
+                    field(4, name(4), milestone, true),
+                    field(5, name(5), form.new_milestone.clone(), false),
+                    field(6, name(6), form.assignees.clone(), false),
+                    field(7, name(7), form.labels.clone(), false),
+                    Line::from(Span::styled(
+                        "   labels: a name adds it, -name removes it; several with commas",
+                        dim(),
+                    )),
                     Line::from(Span::styled(
                         "   the description opens in your editor, in place of this form",
                         dim(),
@@ -1162,6 +1203,72 @@ fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal) {
                     ("←→", "choose"),
                     ("Enter", "review"),
                     ("Ctrl+O", "description"),
+                    ("Esc", "cancel"),
+                ]),
+            )
+        }
+        Modal::Decide(form) => {
+            let width = usize::from(area.width).saturating_sub(40).max(30);
+            let mut lines: Vec<Line> = form
+                .findings
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let on = form.cursor == i;
+                    let anchor = f
+                        .anchor
+                        .as_deref()
+                        .filter(|a| !a.trim().is_empty())
+                        .map(|a| format!("{a}: "))
+                        .unwrap_or_default();
+                    Line::from(vec![
+                        Span::styled(
+                            format!(
+                                " {} ‹ {:<17} › ",
+                                if on { ">" } else { " " },
+                                DecideForm::CHOICES[form.choices[i]]
+                            ),
+                            if on { key_style() } else { dim() },
+                        ),
+                        Span::styled(
+                            format!("{:<5} ", f.severity),
+                            if f.severity == "grave" {
+                                Style::default().fg(Color::Red)
+                            } else {
+                                dim()
+                            },
+                        ),
+                        Span::raw(cut(&format!("{anchor}{}", f.text), width)),
+                    ])
+                })
+                .collect();
+            let text = |i: usize, name: &str, value: &str| {
+                let on = form.cursor == form.findings.len() + i;
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} {name:<12}", if on { ">" } else { " " }),
+                        if on { key_style() } else { dim() },
+                    ),
+                    Span::raw(if on {
+                        format!("{value}▏")
+                    } else {
+                        value.to_string()
+                    }),
+                ])
+            };
+            lines.push(text(0, "instruction", &form.guidance));
+            lines.push(text(1, "why", &form.note));
+            (
+                format!(
+                    " Findings of the critique of {} · #{} ",
+                    form.kind.document(),
+                    form.number
+                ),
+                lines,
+                hints(&[
+                    ("↑↓", "move"),
+                    ("←→", "decide"),
+                    ("Enter", "review"),
                     ("Esc", "cancel"),
                 ]),
             )
@@ -1201,6 +1308,24 @@ fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal) {
         .title(title);
     let inner = b.inner(rect);
     f.render_widget(b, rect);
+    // a line that wraps moves the ones under it: then nothing is clickable
+    if lines.iter().all(|l| l.width() <= usize::from(inner.width)) {
+        let mut hot = v.hot.borrow_mut();
+        for (i, row) in rows.into_iter().enumerate() {
+            if (i as u16) < inner.height {
+                hot.push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), row));
+            }
+        }
+        let last = lines.len() as u16 - 1;
+        if last < inner.height {
+            hot.extend(key_spots(
+                &lines[usize::from(last)],
+                inner.x,
+                inner.y + last,
+                inner.right(),
+            ));
+        }
+    }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
@@ -1223,6 +1348,7 @@ fn draw_foot(f: &mut Frame, area: Rect, v: &ProjectView) {
         pairs.extend([
             ("m", "move"),
             ("e", "edit"),
+            ("V", "decide findings"),
             ("c", "chat"),
             ("a", "agent"),
             ("E", "estimate"),
@@ -1245,10 +1371,19 @@ fn draw_foot(f: &mut Frame, area: Rect, v: &ProjectView) {
             pairs.push(("Q", "run QA / plan"));
         }
         if v.screen == Screen::Milestones {
-            pairs.extend([("←→ 1-5", "tabs"), ("Q", "QA trail"), ("C", "set critique")]);
+            pairs.extend([
+                ("←→ 1-5", "tabs"),
+                ("S", "write specs"),
+                ("Q", "QA trail"),
+                ("C", "set critique"),
+            ]);
         }
         if v.screen == Screen::Development {
-            pairs.extend([("d", "dispatch"), ("x", "take back")]);
+            pairs.extend([
+                ("d", "dispatch"),
+                ("T", "to a developer"),
+                ("x", "take back"),
+            ]);
         } else if v.screen == Screen::CodeReview {
             pairs.extend([("f", "fix review"), ("P", "merge")]);
         } else if v.screen == Screen::Bugs {
@@ -1265,6 +1400,12 @@ fn draw_foot(f: &mut Frame, area: Rect, v: &ProjectView) {
         ]);
         hints(&pairs)
     };
+    // under a dialog the footer's keys would go to the dialog
+    if v.modal.is_none() {
+        v.hot
+            .borrow_mut()
+            .extend(key_spots(&line, area.x, area.y, area.right()));
+    }
     f.render_widget(Paragraph::new(line), area);
 }
 
@@ -1499,6 +1640,81 @@ mod tests {
         assert_eq!(click(&mut v, on_nav), Outcome::None);
         assert_eq!(v.screen, *Screen::ALL.last().unwrap());
         assert!(v.modal.is_some());
+    }
+
+    #[test]
+    fn a_click_presses_a_key_of_the_footer_or_of_a_dialog_and_chooses_in_one() {
+        use crate::app::project::{EditForm, hint_key};
+        use crossterm::event::{KeyCode, KeyEvent};
+        let press = |c: char| Outcome::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        assert_eq!(hint_key("Esc").map(|k| k.code), Some(KeyCode::Esc));
+        assert_eq!(
+            hint_key("Ctrl+R"),
+            Some(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        );
+        for several in ["↑↓", "[ ]", "←→ 1-6", "Ctrl+", ""] {
+            assert_eq!(hint_key(several), None, "{several}");
+        }
+
+        let mut v = view();
+        v.screen = Screen::Board;
+        v.rebuild();
+        let number = row_of(&v, 2);
+        v.set_cursor_for_test(number);
+        // the footer: a key and its label are one target
+        let at = find(&v, "I insights", 0, W);
+        assert_eq!(click(&mut v, at), press('I'));
+        assert_eq!(click(&mut v, (at.0 + 5, at.1)), press('I'));
+        let at = find(&v, "r run next step", 0, W);
+        assert_eq!(click(&mut v, at), press('r'));
+        // a hint that names several keys presses none
+        let at = find(&v, "[ ] screen", 0, W);
+        assert_eq!(click(&mut v, at), Outcome::None);
+
+        // a picker: a click chooses, a second one on the same option is Enter
+        v.modal = Some(Modal::Pick {
+            what: crate::app::project::Pick::MoveTo(2),
+            title: "Move #2 to".into(),
+            options: vec!["first stage".into(), "second stage".into()],
+            cursor: 0,
+        });
+        let at = find(&v, "second stage", 0, W);
+        assert_eq!(click(&mut v, at), Outcome::None);
+        assert!(matches!(&v.modal, Some(Modal::Pick { cursor: 1, .. })));
+        // the wheel moves it too, and the footer under it is not a target
+        mouse(&mut v, MouseEventKind::ScrollUp, at);
+        assert!(matches!(&v.modal, Some(Modal::Pick { cursor: 0, .. })));
+        screen_text(&v, W, H);
+        assert_eq!(click(&mut v, (2, H - 1)), Outcome::None);
+        let at = find(&v, "Esc cancel", 0, W);
+        assert_eq!(
+            click(&mut v, at),
+            Outcome::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        );
+        let at = find(&v, "first stage", 0, W);
+        click(&mut v, at);
+        assert!(
+            matches!(&v.modal, Some(Modal::Confirm { .. })),
+            "{:?}",
+            v.modal
+        );
+
+        // a confirmation: its two keys
+        let at = find(&v, "y do it", 0, W);
+        assert_eq!(click(&mut v, at), press('y'));
+        let at = find(&v, "n cancel", 0, W);
+        assert_eq!(click(&mut v, at), press('n'));
+        assert!(v.modal.is_some(), "the key is pressed by the app, not here");
+
+        // a form: a click on a field goes to it
+        let snap = v.snap.clone().unwrap();
+        v.modal = Some(Modal::Edit(EditForm::of(snap.item(2).unwrap(), &snap)));
+        let at = find(&v, "milestone", 0, W);
+        click(&mut v, at);
+        assert!(matches!(&v.modal, Some(Modal::Edit(f)) if f.field == 4));
+        let at = find(&v, "title", 0, W);
+        click(&mut v, at);
+        assert!(matches!(&v.modal, Some(Modal::Edit(f)) if f.field == 0));
     }
 
     #[test]

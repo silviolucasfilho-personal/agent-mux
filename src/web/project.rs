@@ -297,6 +297,7 @@ async fn activity(State(state): State<Arc<WebState>>, q: ParamsQuery) -> ApiResu
         let now = project::now_ns();
         let all = report::hub_launches(&conn, &s.hub, 0)
             .map_err(|e| ApiError::internal(e.to_string()))?;
+        let extra = report::extra(&conn, &s.hub, &all);
         let month = now - 30 * 86_400 * 1_000_000_000;
         let recent: Vec<report::StepLaunch> = all
             .iter()
@@ -306,8 +307,8 @@ async fn activity(State(state): State<Arc<WebState>>, q: ParamsQuery) -> ApiResu
         Ok(Json(json!({
             "hub": s.hub,
             "sessions": all.len(),
-            "recent": report::observability_lines(&recent, Some(&s), "the last 30 days", now),
-            "ever": report::observability_lines(&all, Some(&s), "ever", now),
+            "recent": report::observability_lines(&recent, Some(&s), &extra, "the last 30 days", now),
+            "ever": report::observability_lines(&all, Some(&s), &extra, "ever", now),
         })))
     })
     .await
