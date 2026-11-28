@@ -258,6 +258,35 @@ pub fn auto_moves(snap: &Snapshot) -> Vec<AutoMove> {
     out
 }
 
+/// The code repositories that make an item one agent-mux closes when it
+/// reaches Done: an open Story, Task or Bug with a `repo:<slug>` label
+/// that names a repository other than the hub. Its pull requests are
+/// there, and GitHub's closing keyword closes nothing across
+/// repositories. `None` for every other item: GitHub closes those.
+pub fn closes_at_done(item: &Item, cfg: &ProjectConfig) -> Option<Vec<String>> {
+    if !item.open
+        || !matches!(
+            item.item_type,
+            Some(ItemType::Story | ItemType::Task | ItemType::Bug)
+        )
+    {
+        return None;
+    }
+    let hub = cfg.hub_repo().slug();
+    let elsewhere: Vec<String> = item
+        .repos
+        .iter()
+        .map(|slug| {
+            cfg.repositories
+                .iter()
+                .find(|c| &c.slug == slug)
+                .map_or_else(|| slug.clone(), |c| c.repo.slug())
+        })
+        .filter(|name| *name != hub)
+        .collect();
+    (!elsewhere.is_empty()).then_some(elsewhere)
+}
+
 impl<'a> Ops<'a> {
     pub(crate) fn read(&self, number: u64) -> Result<Item, String> {
         let mut items = read_items(self.tools, self.cfg, &[number])?;
@@ -465,7 +494,39 @@ impl<'a> Ops<'a> {
                 from.as_deref().unwrap_or("—")
             )),
         }
+        self.close_at_done(&item, to, &mut r);
         Ok(r)
+    }
+
+    /// Closes an item that reached Done and that no pull request can
+    /// close (spec §7.3, §42.10): best effort, and said in the report.
+    fn close_at_done(&self, item: &Item, to: &str, r: &mut Report) {
+        if to != STAGE_DONE {
+            return;
+        }
+        let Some(repos) = closes_at_done(item, self.cfg) else {
+            return;
+        };
+        let n = item.number;
+        let names = repos.join(", ");
+        match write::close(self.tools, self.cfg, n, "completed") {
+            Ok(()) => {
+                let _ = write::comment(
+                    self.tools,
+                    self.cfg,
+                    n,
+                    &format!(
+                        "✅ **Concluída.** O código desta issue foi entregue em outro repositório ({names}), e o GitHub não fecha uma issue a partir de um Pull Request de outro repositório. O agent-mux a fechou quando ela chegou a {STAGE_DONE}."
+                    ),
+                );
+                r.say(format!(
+                    "#{n}: closed as completed: its code is in {names}, and a pull request there closes no issue of the hub"
+                ));
+            }
+            Err(e) => r.say(format!(
+                "! #{n} is at Done and still open: it was not closed: {e}"
+            )),
+        }
     }
 
     /// Puts items at a stage whatever the order says. The one verb that
@@ -528,6 +589,7 @@ impl<'a> Ops<'a> {
                     "; the note on the issue failed"
                 }
             ));
+            self.close_at_done(&item, to, &mut r);
         }
         Ok(r)
     }
@@ -1171,6 +1233,75 @@ esac
                 .unwrap_err()
                 .contains("Spike")
         );
+    }
+
+    #[test]
+    fn an_item_whose_code_is_elsewhere_is_closed_when_it_reaches_done() {
+        // the rule: open, a Story, Task or Bug, with a repository that is not the hub
+        let cfg = config::parse(CONFIG, PathBuf::from("/x/.spec-wave.json")).unwrap();
+        let mut story = item(12, "[STORY] ver", &["[STORY]", "repo:api"]);
+        story.repos = vec!["api".into()];
+        assert_eq!(closes_at_done(&story, &cfg), Some(vec!["api".to_string()]));
+        let mut closed = story.clone();
+        closed.open = false;
+        assert_eq!(closes_at_done(&closed, &cfg), None);
+        let mut feature = story.clone();
+        feature.item_type = Some(ItemType::Feature);
+        assert_eq!(closes_at_done(&feature, &cfg), None);
+        // no label is the hub's own code: GitHub closes that one
+        assert_eq!(
+            closes_at_done(&item(13, "[STORY] x", &["[STORY]"]), &cfg),
+            None
+        );
+
+        let f = fx(
+            &nodes(&[node(
+                12,
+                "[STORY] ver",
+                &["[STORY]", "repo:api"],
+                Some("🧪 QA"),
+                "",
+            )]),
+            "",
+        );
+        let r = f
+            .ops()
+            .repair_stage(&[12], "done", None, true, "merged and accepted")
+            .unwrap();
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.contains("#12: closed as completed: its code is in api")),
+            "{r:?}"
+        );
+        let w = f.writes();
+        let close = w
+            .iter()
+            .position(|c| {
+                c.starts_with("api -X PATCH repos/acme/hub/issues/12 -f state=closed -f state_reason=completed")
+            })
+            .unwrap_or_else(|| panic!("no close: {w:#?}"));
+        // the stage first, the close after it, then why
+        assert!(
+            w[..close]
+                .iter()
+                .any(|c| c.contains("fieldId=F_STAGE") && c.contains("o_done"))
+        );
+        assert!(
+            w[close + 1].starts_with("issue comment 12 ")
+                && w[close + 1].contains("outro repositório (api)"),
+            "{w:#?}"
+        );
+
+        // any other stage, or an item of the hub's own code, closes nothing
+        let f = fx(
+            &nodes(&[node(12, "[STORY] ver", &["[STORY]"], Some("🧪 QA"), "")]),
+            "",
+        );
+        f.ops()
+            .repair_stage(&[12], "done", None, true, "x")
+            .unwrap();
+        assert!(!f.writes().iter().any(|c| c.contains("state=closed")));
     }
 
     #[test]

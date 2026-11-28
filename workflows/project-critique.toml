@@ -29,6 +29,9 @@ default = ""
 [args.tech_override]
 description = "The issue's Tech Override section."
 default = ""
+[args.decisions]
+description = "What a person decided on the findings of an earlier critique: read last, after the documents."
+default = ""
 [args.workspace]
 description = "The code repositories of the Project and their folders, when the hub holds only documents."
 default = ""
@@ -46,5 +49,5 @@ phase = "Work"
 agent = "critic"
 skill = "wf-project-critique"
 isolation = "none"
-args = { kind = "{args.kind}", document = "{args.document}", issue = "{args.issue}", spec = "{args.spec}", plan = "{args.plan}", tech_context = "{args.tech_context}", tech_override = "{args.tech_override}", workspace = "{args.workspace}" }
+args = { kind = "{args.kind}", document = "{args.document}", issue = "{args.issue}", spec = "{args.spec}", plan = "{args.plan}", tech_context = "{args.tech_context}", tech_override = "{args.tech_override}", decisions = "{args.decisions}", workspace = "{args.workspace}" }
 result = "findings"

@@ -15,19 +15,23 @@
 //! - [`store`]: the cache in the trace store (schema v30).
 //! - [`doctor`], [`cli`]: `agent-mux project …`.
 
+pub mod actions;
 pub mod apply;
 pub mod assist;
 pub mod audit;
 pub mod build;
 pub mod cli;
 pub mod config;
+pub mod container;
 pub mod contract;
 pub mod critique;
+pub mod decide;
 pub mod decomposition;
 pub mod deliver;
 pub mod docs;
 pub mod doctor;
 pub mod edit;
+pub mod files;
 pub mod fix_pr;
 pub mod fleet;
 pub mod github;

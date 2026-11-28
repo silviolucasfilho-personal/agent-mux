@@ -211,6 +211,10 @@ pub enum Outcome {
     Run(Op),
     /// Read this issue's description and open it in the operator's editor.
     EditBody(u64),
+    /// Press this key as the keyboard would: a click on a key's hint.
+    Key(KeyEvent),
+    /// Read the findings of this issue's last critique, for the decisions.
+    LoadDecide(u64),
 }
 
 /// Where the last frame put each part of the screen, for the mouse.
@@ -234,6 +238,45 @@ pub struct Drawn {
     /// when the tab is one (the item screen's Documents, Children, Pull
     /// requests and Trace).
     pub rows_at: Option<u16>,
+}
+
+/// Something the last frame drew that a click acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hot {
+    /// A key of the footer or of a dialog's line of keys: a click presses it.
+    Key(KeyEvent),
+    /// An option of a picker.
+    PickRow(usize),
+    /// A field of the new-item or the edit form.
+    Field(usize),
+}
+
+/// The key a hint names (`m`, `Esc`, `Ctrl+R`); none for a hint that
+/// names several (`↑↓`, `[ ]`, `←→ 1-6`).
+pub fn hint_key(name: &str) -> Option<KeyEvent> {
+    let plain = |code| Some(KeyEvent::new(code, KeyModifiers::NONE));
+    match name {
+        "Esc" => plain(KeyCode::Esc),
+        "Enter" => plain(KeyCode::Enter),
+        "Tab" => plain(KeyCode::Tab),
+        _ => {
+            let mut chars = name.chars();
+            if let Some(rest) = name.strip_prefix("Ctrl+") {
+                let mut r = rest.chars();
+                return match (r.next(), r.next()) {
+                    (Some(c), None) => Some(KeyEvent::new(
+                        KeyCode::Char(c.to_ascii_lowercase()),
+                        KeyModifiers::CONTROL,
+                    )),
+                    _ => None,
+                };
+            }
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_graphic() => plain(KeyCode::Char(c)),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// The tab a column of the line of tabs is on. The line is drawn as one
@@ -322,9 +365,13 @@ pub struct ProjectView {
     thread_rx: Option<Receiver<Thread>>,
     /// A description being read for the editor.
     body_rx: Option<Receiver<BodyRead>>,
+    /// The findings of a critique being read for the decisions' form.
+    decide_rx: Option<Receiver<Result<crate::project::decide::DecidePlan, String>>>,
     /// The description that is open in the editor.
     pub body_edit: Option<BodyEdit>,
     pub drawn: Cell<Drawn>,
+    /// The keys, options and fields the last frame drew, for a click.
+    pub hot: std::cell::RefCell<Vec<(Rect, Hot)>>,
 }
 
 /// An issue's description, read for the editor.
@@ -398,8 +445,10 @@ impl ProjectView {
             health_rx: None,
             thread_rx: None,
             body_rx: None,
+            decide_rx: None,
             body_edit: None,
             drawn: Cell::default(),
+            hot: Default::default(),
         }
     }
 
@@ -414,7 +463,7 @@ impl ProjectView {
         self.filtering
             || matches!(
                 self.modal,
-                Some(Modal::Text { .. } | Modal::New(_) | Modal::Edit(_))
+                Some(Modal::Text { .. } | Modal::New(_) | Modal::Edit(_) | Modal::Decide(_))
             )
     }
 
@@ -780,12 +829,63 @@ impl ProjectView {
     /// moves what it is over. A dialog takes no click: what it asks is
     /// answered on the keyboard.
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
-        if self.modal.is_some() {
-            return Outcome::None;
-        }
         let d = self.drawn.get();
         let at = Position::new(ev.column, ev.row);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+            // what is drawn last is on top
+            let hit = self
+                .hot
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(r, _)| r.contains(at))
+                .map(|(_, h)| h.clone());
+            match (hit, self.modal.as_mut()) {
+                (Some(Hot::Key(key)), _) => return Outcome::Key(key),
+                (Some(Hot::PickRow(to)), Some(Modal::Pick { cursor, .. })) => {
+                    if *cursor == to {
+                        return self.modal_key(&enter);
+                    }
+                    *cursor = to;
+                    return Outcome::None;
+                }
+                (Some(Hot::Field(to)), Some(Modal::New(form))) => {
+                    form.field = to;
+                    return Outcome::None;
+                }
+                (Some(Hot::Field(to)), Some(Modal::Edit(form))) => {
+                    form.field = to;
+                    return Outcome::None;
+                }
+                (Some(Hot::Field(to)), Some(Modal::Decide(form))) => {
+                    // a click on the chosen finding turns its decision
+                    if form.cursor == to && to < form.choices.len() {
+                        form.choices[to] = (form.choices[to] + 1) % 3;
+                    }
+                    form.cursor = to;
+                    return Outcome::None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(modal) = self.modal.as_mut() {
+            // a dialog keeps the mouse: the wheel moves a picker, and a
+            // click outside what it drew does nothing
+            if let Modal::Pick {
+                cursor, options, ..
+            } = modal
+            {
+                match ev.kind {
+                    MouseEventKind::ScrollUp => *cursor = cursor.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        *cursor = (*cursor + 1).min(options.len().saturating_sub(1))
+                    }
+                    _ => {}
+                }
+            }
+            return Outcome::None;
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) if d.nav.contains(at) => {
                 let to = d.nav_start + usize::from(ev.row - d.nav.y);
@@ -896,7 +996,7 @@ impl ProjectView {
             && let KeyCode::Char(c) = key.code
             && matches!(
                 c,
-                'm' | 'M' | 't' | 'R' | 'D' | 'r' | 'E' | 'W' | 'c' | 'a' | 'Q' | 'e'
+                'm' | 'M' | 't' | 'R' | 'D' | 'r' | 'E' | 'W' | 'c' | 'a' | 'Q' | 'e' | 'V'
             )
         {
             return self.verb_key(c).unwrap_or(Outcome::None);
@@ -1152,6 +1252,11 @@ pub enum Op {
         number: u64,
         edit: crate::project::edit::Edit,
     },
+    /// A person's decisions on the findings of a critique: one comment.
+    Decide {
+        number: u64,
+        ask: crate::project::decide::Ask,
+    },
 }
 
 impl Op {
@@ -1169,6 +1274,7 @@ impl Op {
             Op::RunStep { number, .. } => format!("starting the next step of #{number}"),
             Op::Process { number, what, .. } => format!("starting {what} of #{number}"),
             Op::Edit { number, .. } => format!("editing #{number}"),
+            Op::Decide { number, .. } => format!("recording the decisions on #{number}"),
         }
     }
 }
@@ -1189,9 +1295,14 @@ pub enum Pick {
 /// What a typed line is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextFor {
-    RepairReason { number: u64, stage: String },
+    RepairReason {
+        number: u64,
+        stage: String,
+    },
     RejectReason(u64),
     DuplicateOf(u64),
+    /// The login of the developer an item is dispatched to.
+    DispatchTo(u64),
 }
 
 /// The new-item form.
@@ -1219,10 +1330,25 @@ pub struct EditForm {
     /// "none", then the milestones the item may be put in.
     pub milestones: Vec<String>,
     pub milestone: usize,
-    /// The field with the keyboard: title, priority, milestone.
+    /// The field with the keyboard, one of [`EditForm::FIELDS`].
     pub field: usize,
     /// What the item had when the form opened: title, priority, milestone.
     pub was: (String, usize, usize),
+    /// The item's own type, and the choice: 0 keeps it, then an index
+    /// into [`ItemType::ALL`], plus one.
+    pub own_type: Option<ItemType>,
+    pub item_type: usize,
+    /// 0 is none; then an index into the areas, plus one.
+    pub area: usize,
+    pub was_area: usize,
+    /// The title of a milestone to create, used when the milestone
+    /// chosen is the last one, [`EditForm::NEW_MILESTONE`].
+    pub new_milestone: String,
+    /// The logins, with commas.
+    pub assignees: String,
+    pub was_assignees: String,
+    /// Labels to add, and with a `-` before the name to remove.
+    pub labels: String,
 }
 
 impl EditForm {
@@ -1251,7 +1377,14 @@ impl EditForm {
             .as_ref()
             .and_then(|p| PRIORITIES.iter().position(|x| x == p))
             .map_or(0, |i| i + 1);
+        milestones.push(Self::NEW_MILESTONE.to_string());
         let title = item.name().to_string();
+        let area = item
+            .fields
+            .get(FIELD_AREA)
+            .and_then(|a| AREAS.iter().position(|x| x == a))
+            .map_or(0, |i| i + 1);
+        let assignees = item.assignees.join(", ");
         EditForm {
             number: item.number,
             was: (title.clone(), priority, milestone),
@@ -1260,7 +1393,55 @@ impl EditForm {
             milestones,
             milestone,
             field: 0,
+            own_type: item.item_type,
+            item_type: 0,
+            area,
+            was_area: area,
+            new_milestone: String::new(),
+            was_assignees: assignees.clone(),
+            assignees,
+            labels: String::new(),
         }
+    }
+
+    /// The fields, in order.
+    pub const FIELDS: [&'static str; 8] = [
+        "title",
+        "type",
+        "priority",
+        "area",
+        "milestone",
+        "new name",
+        "assignees",
+        "labels ±",
+    ];
+    /// The last milestone of the list: one that is created.
+    pub const NEW_MILESTONE: &'static str = "+ a new milestone";
+
+    /// The type the form shows: the one chosen, or the item's own.
+    pub fn type_name(&self) -> String {
+        match self
+            .item_type
+            .checked_sub(1)
+            .and_then(|i| ItemType::ALL.get(i))
+        {
+            Some(t) => t.as_str().to_string(),
+            None => format!(
+                "{} (as it is)",
+                self.own_type.map_or("none", ItemType::as_str)
+            ),
+        }
+    }
+
+    pub fn area_name(i: usize) -> &'static str {
+        i.checked_sub(1)
+            .and_then(|i| AREAS.get(i))
+            .copied()
+            .unwrap_or(crate::project::edit::NONE)
+    }
+
+    fn creates_milestone(&self) -> bool {
+        self.milestones.get(self.milestone).map(String::as_str) == Some(Self::NEW_MILESTONE)
     }
 
     fn priority_name(i: usize) -> &'static str {
@@ -1290,7 +1471,14 @@ impl EditForm {
             ));
             edit.priority = Some(self.priority.checked_sub(1).map(|_| to.to_string()));
         }
-        if self.milestone != self.was.2 {
+        if self.creates_milestone() {
+            let name = self.new_milestone.trim();
+            lines.push(format!(
+                "milestone: a new one, \"{name}\", is created and the item put in it"
+            ));
+            edit.milestone = Some(Some(name.to_string()));
+            edit.create_milestone = true;
+        } else if self.milestone != self.was.2 {
             let name = |i: usize| self.milestones.get(i).map_or("none", String::as_str);
             lines.push(format!(
                 "milestone: {} → {}",
@@ -1303,7 +1491,162 @@ impl EditForm {
                     .and_then(|_| self.milestones.get(self.milestone).cloned()),
             );
         }
+        if let Some(to) = self
+            .item_type
+            .checked_sub(1)
+            .and_then(|i| ItemType::ALL.get(i))
+            && Some(*to) != self.own_type
+        {
+            lines.push(format!(
+                "type: {} → {} (the title's tag, the label and the board's field; its stage stays)",
+                self.own_type.map_or("none", ItemType::as_str),
+                to.as_str()
+            ));
+            edit.item_type = Some(*to);
+        }
+        if self.area != self.was_area {
+            let to = Self::area_name(self.area);
+            lines.push(format!(
+                "area: {} → {to} (the board's field, and the description's line when it has one)",
+                Self::area_name(self.was_area)
+            ));
+            edit.area = Some(self.area.checked_sub(1).map(|_| to.to_string()));
+        }
+        let people = crate::project::edit::Edit::list(&self.assignees);
+        if people != crate::project::edit::Edit::list(&self.was_assignees) {
+            lines.push(format!(
+                "assignees: {} → {}",
+                if self.was_assignees.is_empty() {
+                    "none"
+                } else {
+                    self.was_assignees.as_str()
+                },
+                if people.is_empty() {
+                    "none".to_string()
+                } else {
+                    people.join(", ")
+                }
+            ));
+            edit.assignees = Some(people);
+        }
+        for name in crate::project::edit::Edit::list(&self.labels) {
+            match name.strip_prefix('-') {
+                Some(gone) if !gone.trim().is_empty() => {
+                    edit.remove_labels.push(gone.trim().to_string())
+                }
+                Some(_) => {}
+                None => edit.add_labels.push(name),
+            }
+        }
+        if !edit.add_labels.is_empty() || !edit.remove_labels.is_empty() {
+            let mut parts = Vec::new();
+            if !edit.add_labels.is_empty() {
+                parts.push(format!("+ {}", edit.add_labels.join(", ")));
+            }
+            if !edit.remove_labels.is_empty() {
+                parts.push(format!("− {}", edit.remove_labels.join(", ")));
+            }
+            lines.push(format!("labels: {}", parts.join("  ")));
+        }
         (edit, lines)
+    }
+}
+
+/// The decisions' form: the findings of the last critique, each with a
+/// choice, then an instruction for the next critique and a note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecideForm {
+    pub number: u64,
+    pub kind: crate::project::critique::Kind,
+    pub findings: Vec<crate::project::critique::Listed>,
+    /// Per finding: 0 no decision, 1 accepted as a risk, 2 the document
+    /// is right.
+    pub choices: Vec<usize>,
+    pub was: Vec<usize>,
+    pub guidance: String,
+    pub was_guidance: String,
+    /// Why, for the decisions made now.
+    pub note: String,
+    /// A finding, then the instruction, then the note.
+    pub cursor: usize,
+}
+
+impl DecideForm {
+    pub const CHOICES: [&'static str; 3] = ["no decision", "accept the risk", "document is right"];
+
+    pub fn of(plan: &crate::project::decide::DecidePlan) -> Self {
+        use crate::project::critique::{DISPOSITION_ACCEPT, DISPOSITION_CORRECT};
+        let choices: Vec<usize> = plan
+            .findings
+            .iter()
+            .map(|f| {
+                match plan
+                    .standing
+                    .get(&f.fingerprint)
+                    .map(|d| d.disposition.as_str())
+                {
+                    Some(DISPOSITION_ACCEPT) => 1,
+                    Some(DISPOSITION_CORRECT) => 2,
+                    _ => 0,
+                }
+            })
+            .collect();
+        let guidance = plan.standing.guidance.clone().unwrap_or_default();
+        DecideForm {
+            number: plan.number,
+            kind: plan.kind,
+            findings: plan.findings.clone(),
+            was: choices.clone(),
+            choices,
+            was_guidance: guidance.clone(),
+            guidance,
+            note: String::new(),
+            cursor: 0,
+        }
+    }
+
+    /// What the operator changed, and a line for each change.
+    pub fn changes(&self) -> (crate::project::decide::Ask, Vec<String>) {
+        let mut ask = crate::project::decide::Ask {
+            kind: Some(self.kind),
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        for (i, f) in self.findings.iter().enumerate() {
+            if self.choices[i] == self.was[i] {
+                continue;
+            }
+            match self.choices[i] {
+                1 => ask.accept.push(f.fingerprint.clone()),
+                2 => ask.correct.push(f.fingerprint.clone()),
+                _ => ask.clear.push(f.fingerprint.clone()),
+            }
+            let text: String = f.text.chars().take(70).collect();
+            lines.push(format!(
+                "{}: {} → {}",
+                text,
+                Self::CHOICES[self.was[i]],
+                Self::CHOICES[self.choices[i]]
+            ));
+        }
+        let guidance = self.guidance.trim();
+        if guidance != self.was_guidance.trim() {
+            lines.push(format!(
+                "instruction for the next critique: {}",
+                if guidance.is_empty() {
+                    "none"
+                } else {
+                    guidance
+                }
+            ));
+            ask.guidance = Some((!guidance.is_empty()).then(|| guidance.to_string()));
+        }
+        let note = self.note.trim();
+        if !note.is_empty() && !(ask.accept.is_empty() && ask.correct.is_empty()) {
+            lines.push(format!("why: {note}"));
+            ask.note = Some(note.to_string());
+        }
+        (ask, lines)
     }
 }
 
@@ -1322,6 +1665,8 @@ pub enum Modal {
     },
     New(NewForm),
     Edit(EditForm),
+    /// A person's decisions on the findings of a critique.
+    Decide(DecideForm),
     /// What will be written, and the operator's yes.
     Confirm {
         lines: Vec<String>,
@@ -1430,6 +1775,40 @@ impl ProjectView {
                 });
                 Outcome::None
             }
+            'S' => {
+                let features = milestone_features(snap, Some(&m.title));
+                let inventory = crate::project::audit::inspect_milestone(&features);
+                if inventory.gerar.is_empty() {
+                    return Outcome::Notice(format!(
+                        "\"{}\": no Feature lacks its spec (one waiting for its merge is not one to write)",
+                        m.title
+                    ));
+                }
+                let list = inventory
+                    .gerar
+                    .iter()
+                    .map(|f| format!("#{}", f.number))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.modal = Some(Modal::Confirm {
+                    lines: vec![
+                        format!("Write the specs milestone \"{}\" lacks?", m.title),
+                        format!("The preflight is read again; with no block, the next step of {list} runs, one Feature at a time: a read-only session writes spec.md."),
+                        "Each spec is published by pull request on its own branch; nothing is written to your checkout and nothing is merged.".into(),
+                    ],
+                    op: Op::Process {
+                        number: 0,
+                        args: vec![
+                            "preflight".into(),
+                            "--milestone".into(),
+                            reference,
+                            "--generate".into(),
+                        ],
+                        what: "the milestone's specs".into(),
+                    },
+                });
+                Outcome::None
+            }
             _ => {
                 let open = milestone_features(snap, Some(&m.title)).len();
                 if open < 2 {
@@ -1477,7 +1856,7 @@ impl ProjectView {
     /// A verb's key. `None`: the key is not a verb here.
     fn verb_key(&mut self, c: char) -> Option<Outcome> {
         // the fleet's keys are the Development screen's alone
-        let fleet_key = matches!(c, 'd' | 'x' | 'b') && self.screen == Screen::Development;
+        let fleet_key = matches!(c, 'd' | 'x' | 'b' | 'T') && self.screen == Screen::Development;
         if !fleet_key
             && !matches!(
                 c,
@@ -1497,8 +1876,9 @@ impl ProjectView {
                     | 'I'
                     | 'Q'
                     | 'e'
+                    | 'V'
             )
-            && !(c == 'C' && self.selected_milestone().is_some())
+            && !(matches!(c, 'C' | 'S') && self.selected_milestone().is_some())
         {
             return None;
         }
@@ -1509,13 +1889,35 @@ impl ProjectView {
             return Some(Outcome::Notice(format!("wait: {what}")));
         }
         if let Some(m) = self.selected_milestone().cloned()
-            && matches!(c, 'r' | 'Q' | 'C')
+            && matches!(c, 'r' | 'Q' | 'C' | 'S')
         {
             return Some(self.milestone_key(c, &m));
         }
         let target = self.target().cloned();
         let need = |what: &str| Some(Outcome::Notice(format!("select an item to {what}")));
         match c {
+            'T' if fleet_key => {
+                use crate::project::fleet::State;
+                let Some(it) = target else {
+                    return need("dispatch to a developer");
+                };
+                let n = it.number;
+                if let Some(d) = self
+                    .dispatches
+                    .iter()
+                    .find(|d| d.item == n && d.state != State::Blocked)
+                {
+                    return Some(Outcome::Notice(format!(
+                        "#{n} is already dispatched: {}",
+                        d.line(crate::project::now_ns())
+                    )));
+                }
+                self.modal = Some(Modal::Text {
+                    what: TextFor::DispatchTo(n),
+                    label: format!("Dispatch #{n} to which developer? (their GitHub login)"),
+                    text: String::new(),
+                });
+            }
             'd' | 'x' | 'b' if fleet_key => {
                 use crate::project::fleet::State;
                 let Some(it) = target else {
@@ -1573,6 +1975,12 @@ impl ProjectView {
                         what: "the cancellation".into(),
                     },
                 });
+            }
+            'V' => {
+                let Some(it) = target else {
+                    return need("decide on the findings of");
+                };
+                return Some(Outcome::LoadDecide(it.number));
             }
             'c' => {
                 let Some(it) = target else {
@@ -2142,16 +2550,31 @@ impl ProjectView {
                                 .unwrap_or(choice);
                             return Outcome::Agent(number, name);
                         }
-                        Pick::MoveTo(number) => self.confirm(
-                            vec![
+                        Pick::MoveTo(number) => {
+                            let mut lines = vec![
                                 format!("Move #{number} to {choice}, with status Todo."),
                                 "This writes the board's Etapa and Status fields.".into(),
-                            ],
-                            Op::Move {
-                                number,
-                                stage: choice,
-                            },
-                        ),
+                            ];
+                            // an item whose code is in another repository
+                            // is closed here: no pull request can
+                            if choice == STAGE_DONE
+                                && let (Some(cfg), Some(it)) =
+                                    (&self.cfg, self.snap.as_ref().and_then(|s| s.item(number)))
+                                && let Some(repos) = ops::closes_at_done(it, cfg)
+                            {
+                                lines.push(format!(
+                                    "It also closes the issue as completed, with a comment: its code is in {}, and a pull request there closes no issue of the hub.",
+                                    repos.join(", ")
+                                ));
+                            }
+                            self.confirm(
+                                lines,
+                                Op::Move {
+                                    number,
+                                    stage: choice,
+                                },
+                            )
+                        }
                         Pick::RepairTo(number) => {
                             self.modal = Some(Modal::Text {
                                 what: TextFor::RepairReason {
@@ -2236,6 +2659,36 @@ impl ProjectView {
                                 of: None,
                             },
                         ),
+                        TextFor::DispatchTo(number) => {
+                            let login = typed.trim_start_matches('@').to_string();
+                            if login.is_empty()
+                                || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                            {
+                                self.modal = Some(Modal::Text {
+                                    what: TextFor::DispatchTo(number),
+                                    label,
+                                    text,
+                                });
+                                return Outcome::Notice(format!("\"{login}\" is not a login"));
+                            }
+                            self.confirm(
+                                vec![
+                                    format!("Dispatch #{number} to @{login}?"),
+                                    "This writes a comment on the issue that asks for it. Nothing runs on this machine.".into(),
+                                    format!("It starts when @{login}'s `agent-mux project fleet run` next reads the hub's comments, and only if you may triage the repository."),
+                                ],
+                                Op::Process {
+                                    number,
+                                    args: vec![
+                                        "dispatch".into(),
+                                        number.to_string(),
+                                        "--to".into(),
+                                        login,
+                                    ],
+                                    what: "the request".into(),
+                                },
+                            )
+                        }
                         TextFor::DuplicateOf(number) => {
                             match typed.trim_start_matches('#').parse::<u64>() {
                                 Ok(original) if original != number => self.confirm(
@@ -2331,37 +2784,117 @@ impl ProjectView {
                 }
                 self.modal = Some(Modal::New(form));
             }
+            Modal::Decide(mut form) => {
+                let rows = form.findings.len();
+                match key.code {
+                    KeyCode::Tab | KeyCode::Down => form.cursor = (form.cursor + 1) % (rows + 2),
+                    KeyCode::BackTab | KeyCode::Up => {
+                        form.cursor = (form.cursor + rows + 1) % (rows + 2)
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if form.cursor < rows => {
+                        let at = &mut form.choices[form.cursor];
+                        *at = if key.code == KeyCode::Left {
+                            (*at + 2) % 3
+                        } else {
+                            (*at + 1) % 3
+                        };
+                    }
+                    KeyCode::Backspace if form.cursor == rows => {
+                        form.guidance.pop();
+                    }
+                    KeyCode::Backspace if form.cursor == rows + 1 => {
+                        form.note.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && form.cursor == rows => form.guidance.push(c),
+                    KeyCode::Char(c) if !ctrl && form.cursor == rows + 1 => form.note.push(c),
+                    KeyCode::Enter => {
+                        let (ask, changes) = form.changes();
+                        if ask.is_empty() {
+                            self.modal = Some(Modal::Decide(form));
+                            return Outcome::Notice(
+                                "nothing was decided: [Esc] closes the form".into(),
+                            );
+                        }
+                        let mut lines = vec![format!(
+                            "Record these decisions on the critique of {} of #{}:",
+                            form.kind.document(),
+                            form.number
+                        )];
+                        lines.extend(changes);
+                        lines.push("One comment is written on the issue; no label changes. The next critique reads it: a decided finding no longer blocks, and an accepted risk is then marked `spec-wave:risk-accepted`.".into());
+                        self.confirm(
+                            lines,
+                            Op::Decide {
+                                number: form.number,
+                                ask,
+                            },
+                        );
+                        return Outcome::None;
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::Decide(form));
+            }
             Modal::Edit(mut form) => {
                 match key.code {
                     // the description is edited as a file, not in this form
                     KeyCode::Char('o') if ctrl => return Outcome::EditBody(form.number),
-                    KeyCode::Tab | KeyCode::Down => form.field = (form.field + 1) % 3,
-                    KeyCode::BackTab | KeyCode::Up => form.field = (form.field + 2) % 3,
-                    KeyCode::Left | KeyCode::Right if form.field == 1 => {
-                        let n = PRIORITIES.len() + 1;
-                        form.priority = if key.code == KeyCode::Right {
-                            (form.priority + 1) % n
-                        } else {
-                            (form.priority + n - 1) % n
+                    KeyCode::Tab | KeyCode::Down => {
+                        form.field = (form.field + 1) % EditForm::FIELDS.len()
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        let n = EditForm::FIELDS.len();
+                        form.field = (form.field + n - 1) % n
+                    }
+                    KeyCode::Left | KeyCode::Right if (1..=4).contains(&form.field) => {
+                        let right = key.code == KeyCode::Right;
+                        let turn = |at: usize, n: usize| {
+                            let n = n.max(1);
+                            if right {
+                                (at + 1) % n
+                            } else {
+                                (at + n - 1) % n
+                            }
+                        };
+                        match form.field {
+                            1 => form.item_type = turn(form.item_type, ItemType::ALL.len() + 1),
+                            2 => form.priority = turn(form.priority, PRIORITIES.len() + 1),
+                            3 => form.area = turn(form.area, AREAS.len() + 1),
+                            _ => form.milestone = turn(form.milestone, form.milestones.len()),
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        match form.field {
+                            0 => form.title.pop(),
+                            5 => form.new_milestone.pop(),
+                            6 => form.assignees.pop(),
+                            7 => form.labels.pop(),
+                            _ => None,
                         };
                     }
-                    KeyCode::Left | KeyCode::Right if form.field == 2 => {
-                        let n = form.milestones.len().max(1);
-                        form.milestone = if key.code == KeyCode::Right {
-                            (form.milestone + 1) % n
-                        } else {
-                            (form.milestone + n - 1) % n
-                        };
-                    }
-                    KeyCode::Backspace if form.field == 0 => {
-                        form.title.pop();
-                    }
-                    KeyCode::Char(c) if !ctrl && form.field == 0 => form.title.push(c),
+                    KeyCode::Char(c) if !ctrl => match form.field {
+                        0 => form.title.push(c),
+                        5 => {
+                            // a name typed here is a milestone to create
+                            form.new_milestone.push(c);
+                            form.milestone = form.milestones.len().saturating_sub(1);
+                        }
+                        6 => form.assignees.push(c),
+                        7 => form.labels.push(c),
+                        _ => {}
+                    },
                     KeyCode::Enter => {
                         if form.title.trim().is_empty() {
                             form.field = 0;
                             self.modal = Some(Modal::Edit(form));
                             return Outcome::Notice("a title is needed".into());
+                        }
+                        if form.creates_milestone() && form.new_milestone.trim().is_empty() {
+                            form.field = 5;
+                            self.modal = Some(Modal::Edit(form));
+                            return Outcome::Notice(
+                                "type the new milestone's name, or choose another milestone".into(),
+                            );
                         }
                         let (edit, changes) = form.changes();
                         if changes.is_empty() {
@@ -3353,6 +3886,18 @@ impl App {
                     out.extend(cli::audit_lines(&a.result, &a.verdict));
                     out.push(String::new());
                     out.push(cli::audit_tail(&a.verdict));
+                    // the last set critique that ran here, with its findings
+                    match crate::project::audit::kept_critique(
+                        &scratch,
+                        &snap.hub,
+                        milestone.number,
+                    ) {
+                        Some(kept) => out.extend(crate::project::audit::kept_critique_lines(&kept)),
+                        None => {
+                            out.push(String::new());
+                            out.push("No set critique has run here: [C] runs one.".into());
+                        }
+                    }
                     out
                 }),
             };
@@ -3606,8 +4151,12 @@ impl App {
                 .as_deref()
                 .filter(|p| p.is_file())
                 .and_then(|p| crate::tracing::store::open_ro(p).ok())
-                .and_then(|conn| pr::hub_launches(&conn, &hub, 0).ok());
-            if let Some(all) = all {
+                .and_then(|conn| {
+                    let all = pr::hub_launches(&conn, &hub, 0).ok()?;
+                    let extra = pr::extra(&conn, &hub, &all);
+                    Some((all, extra))
+                });
+            if let Some((all, extra)) = all {
                 let now = crate::project::now_ns();
                 let month = now - 30 * 86_400 * 1_000_000_000;
                 let recent: Vec<pr::StepLaunch> = all
@@ -3617,8 +4166,14 @@ impl App {
                     .collect();
                 view.totals = pr::item_totals(&all, view.snap.as_ref(), now);
                 view.activity = [
-                    pr::observability_lines(&recent, view.snap.as_ref(), "the last 30 days", now),
-                    pr::observability_lines(&all, view.snap.as_ref(), "ever", now),
+                    pr::observability_lines(
+                        &recent,
+                        view.snap.as_ref(),
+                        &extra,
+                        "the last 30 days",
+                        now,
+                    ),
+                    pr::observability_lines(&all, view.snap.as_ref(), &extra, "ever", now),
                 ];
             }
         }
@@ -3645,6 +4200,26 @@ impl App {
         {
             view.thread_rx = None;
             view.thread = Some(thread);
+        }
+        if let Some(rx) = &view.decide_rx
+            && let Ok(read) = rx.try_recv()
+        {
+            view.decide_rx = None;
+            match read {
+                Ok(plan) if plan.findings.is_empty() => {
+                    notice = Some(Notice::info(format!(
+                        "the last critique of {} of #{} found nothing: there is nothing to decide",
+                        plan.kind.document(),
+                        plan.number
+                    )));
+                }
+                // a dialog that opened meanwhile is not replaced
+                Ok(plan) if view.modal.is_none() => {
+                    view.modal = Some(Modal::Decide(DecideForm::of(&plan)));
+                }
+                Ok(_) => {}
+                Err(e) => notice = Some(Notice::info(format!("project: {e}"))),
+            }
         }
         let mut open_body = None;
         if let Some(rx) = &view.body_rx
@@ -3726,6 +4301,33 @@ impl App {
         std::thread::spawn(move || {
             let body = crate::project::github::issue_detail(&tools, &cfg, number).map(|d| d.body);
             let _ = tx.send(BodyRead { number, body });
+        });
+    }
+
+    /// Reads the findings of the issue's last critique on a thread of its
+    /// own; the tick opens the decisions' form on them. Only reads.
+    pub fn project_load_decide(&mut self, number: u64) {
+        let tools = self.project_tools();
+        let Mode::Project(view) = &mut self.mode else {
+            return;
+        };
+        let Some(cfg) = view.cfg.clone() else { return };
+        if view.decide_rx.is_some() {
+            self.notice = Some(Notice::info("the findings are being read"));
+            return;
+        }
+        let (tx, rx) = channel();
+        view.decide_rx = Some(rx);
+        self.notice = Some(Notice::info(format!(
+            "reading the last critique of #{number}"
+        )));
+        std::thread::spawn(move || {
+            let ops = ops::Ops {
+                tools: &tools,
+                cfg: &cfg,
+                seen_board: None,
+            };
+            let _ = tx.send(ops.decide_plan(number, &Default::default()));
         });
     }
 
@@ -3866,6 +4468,9 @@ impl App {
                 Op::Edit { number, edit } => run
                     .edit_plan(*number, edit)
                     .and_then(|plan| run.edit_write(&plan)),
+                Op::Decide { number, ask } => run
+                    .decide_plan(*number, ask)
+                    .and_then(|plan| run.decide_write(&plan)),
                 Op::RunStep { .. } | Op::Process { .. } => {
                     Err("a step is started as its own process".to_string())
                 }
@@ -3916,6 +4521,8 @@ impl App {
         };
         match outcome {
             Outcome::None => {}
+            Outcome::Key(key) => self.handle_key(&key, Instant::now()),
+            Outcome::LoadDecide(n) => self.project_load_decide(n),
             Outcome::Close => self.mode = Mode::Main,
             Outcome::Sync => {
                 if view.cfg.is_none() {
@@ -4327,12 +4934,49 @@ mod tests {
         assert!(matches!(op, Op::Process { args, .. } if args == &["cancel", &n.to_string()]));
         v.modal = None;
 
+        // `T` asks for a login, then asks before the comment is written
+        v.handle_key(&key(KeyCode::Char('T')));
+        assert!(matches!(
+            &v.modal,
+            Some(Modal::Text { what: TextFor::DispatchTo(x), .. }) if *x == n
+        ));
+        typed(&mut v, "not a login");
+        assert!(matches!(
+            v.handle_key(&key(KeyCode::Enter)),
+            Outcome::Notice(m) if m.contains("is not a login")
+        ));
+        for _ in 0.."not a login".len() {
+            v.handle_key(&key(KeyCode::Backspace));
+        }
+        typed(&mut v, "@maria-dev");
+        v.handle_key(&key(KeyCode::Enter));
+        let Some(Modal::Confirm { lines, op }) = &v.modal else {
+            panic!("no confirmation: {:?}", v.modal)
+        };
+        assert!(
+            lines[0].contains(&format!("#{n} to @maria-dev")),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("Nothing runs on this machine"),
+            "{lines:?}"
+        );
+        assert!(matches!(
+            op,
+            Op::Process { args, .. } if args == &["dispatch", &n.to_string(), "--to", "maria-dev"]
+        ));
+        v.modal = None;
+
         // running: a second dispatch is refused, and the keys do nothing on other screens
         v.dispatches[0].state = State::Running;
         v.rebuild();
         v.set_cursor_for_test(1);
         assert!(matches!(
             v.handle_key(&key(KeyCode::Char('d'))),
+            Outcome::Notice(m) if m.contains("already dispatched")
+        ));
+        assert!(matches!(
+            v.handle_key(&key(KeyCode::Char('T'))),
             Outcome::Notice(m) if m.contains("already dispatched")
         ));
         v.screen = Screen::Backlog;
@@ -4565,6 +5209,37 @@ mod tests {
             Op::Process { args, .. }
                 if args == &["audit", "--milestone", number.as_str(), "--critique"]
         ));
+
+        // `S` writes the specs the milestone lacks, and only those
+        for i in v.snap.as_mut().unwrap().items.iter_mut() {
+            if i.number == feature || i.number == 9001 {
+                i.docs.clear();
+            }
+        }
+        let lacking = crate::project::audit::inspect_milestone(&milestone_features(
+            v.snap.as_ref().unwrap(),
+            Some(&m.title),
+        ))
+        .gerar
+        .len();
+        if lacking == 0 {
+            assert!(matches!(
+                v.handle_key(&key(KeyCode::Char('S'))),
+                Outcome::Notice(n) if n.contains("no Feature lacks its spec")
+            ));
+        } else {
+            v.handle_key(&key(KeyCode::Char('S')));
+            let Some(Modal::Confirm { lines, op }) = v.modal.take() else {
+                panic!("no confirmation")
+            };
+            assert!(lines[0].contains("Write the specs"), "{lines:?}");
+            assert!(lines[2].contains("nothing is merged"), "{lines:?}");
+            assert!(matches!(
+                &op,
+                Op::Process { args, .. }
+                    if args == &["preflight", "--milestone", number.as_str(), "--generate"]
+            ));
+        }
 
         // `C` is a verb only on a milestone's row
         v.screen = Screen::Board;
@@ -4870,7 +5545,7 @@ mod tests {
         };
         assert_eq!(form.title, "Cadastro de Pedidos");
         assert_eq!(form.priority, 2);
-        assert_eq!(form.milestones, vec!["none", "v1"]);
+        assert_eq!(form.milestones, vec!["none", "v1", EditForm::NEW_MILESTONE]);
         assert_eq!(form.milestone, 1);
         assert!(v.text_entry_active());
         // nothing changed: the form stays and says so
@@ -4881,8 +5556,11 @@ mod tests {
         assert!(matches!(v.modal, Some(Modal::Edit(_))));
         // letters are the title's, verbs included
         typed(&mut v, " novo");
+        // title, type, priority, area, milestone
+        v.handle_key(&key(KeyCode::Tab));
         v.handle_key(&key(KeyCode::Tab));
         v.handle_key(&key(KeyCode::Left));
+        v.handle_key(&key(KeyCode::Tab));
         v.handle_key(&key(KeyCode::Tab));
         v.handle_key(&key(KeyCode::Left));
         v.handle_key(&key(KeyCode::Enter));
@@ -4903,6 +5581,7 @@ mod tests {
                     milestone: Some(None),
                     body: None,
                     body_base: None,
+                    ..Default::default()
                 },
             }
         );
@@ -4911,8 +5590,9 @@ mod tests {
         // one field changed: only it is asked for
         on_item(&mut v, Screen::Board, 2);
         v.handle_key(&key(KeyCode::Char('e')));
-        v.handle_key(&key(KeyCode::Down));
-        v.handle_key(&key(KeyCode::Down));
+        for _ in 0..4 {
+            v.handle_key(&key(KeyCode::Down));
+        }
         v.handle_key(&key(KeyCode::Right));
         v.handle_key(&key(KeyCode::Enter));
         let Some(Modal::Confirm { op, .. }) = &v.modal else {
@@ -4928,6 +5608,54 @@ mod tests {
                 },
             }
         );
+        v.handle_key(&key(KeyCode::Esc));
+
+        // the type, the area, the people, the labels and a new milestone
+        v.handle_key(&key(KeyCode::Char('e')));
+        v.handle_key(&key(KeyCode::Tab));
+        v.handle_key(&key(KeyCode::Left)); // the last type: RFC
+        v.handle_key(&key(KeyCode::Tab));
+        v.handle_key(&key(KeyCode::Tab));
+        v.handle_key(&key(KeyCode::Right)); // the area after its own
+        v.handle_key(&key(KeyCode::Tab));
+        v.handle_key(&key(KeyCode::Left)); // the last milestone: a new one
+        assert_eq!(
+            v.handle_key(&key(KeyCode::Enter)),
+            Outcome::Notice("type the new milestone's name, or choose another milestone".into())
+        );
+        typed(&mut v, "v9");
+        v.handle_key(&key(KeyCode::Tab));
+        typed(&mut v, "@ana, bia");
+        v.handle_key(&key(KeyCode::Tab));
+        typed(&mut v, "urgente, -stale");
+        v.handle_key(&key(KeyCode::Enter));
+        let Some(Modal::Confirm { lines, op }) = &v.modal else {
+            panic!("no confirmation: {:?}", v.modal)
+        };
+        let said = lines.join("\n");
+        for want in [
+            "milestone: a new one, \"v9\"",
+            "type: Story → RFC",
+            "area: Backend → Mobile",
+            "assignees: none → ana, bia",
+            "labels: + urgente  − stale",
+        ] {
+            assert!(said.contains(want), "{want}\n{said}");
+        }
+        let Op::Edit { edit, .. } = op else {
+            panic!("{op:?}")
+        };
+        assert_eq!(edit.item_type, Some(ItemType::Rfc));
+        assert_eq!(edit.area, Some(Some("Mobile".into())));
+        assert_eq!(edit.milestone, Some(Some("v9".into())));
+        assert!(edit.create_milestone);
+        assert_eq!(
+            edit.assignees,
+            Some(vec!["ana".to_string(), "bia".to_string()])
+        );
+        assert_eq!(edit.add_labels, ["urgente"]);
+        assert_eq!(edit.remove_labels, ["stale"]);
+        assert!(edit.title.is_none() && edit.priority.is_none());
         v.handle_key(&key(KeyCode::Esc));
 
         // an empty title is refused in the form
@@ -4952,6 +5680,66 @@ mod tests {
             v.handle_key(&key(KeyCode::Char('e'))),
             Outcome::Notice("select an item to edit".into())
         );
+    }
+
+    #[test]
+    fn decisions_on_findings_are_chosen_then_confirmed() {
+        use crate::project::critique::{self, Finding, Kind};
+        use crate::project::decide;
+        let mut v = view();
+        on_item(&mut v, Screen::Board, 1);
+        // the key asks for a read; the form opens on what was read
+        assert_eq!(
+            v.handle_key(&key(KeyCode::Char('V'))),
+            Outcome::LoadDecide(1)
+        );
+        let findings = vec![
+            Finding {
+                severity: "grave".into(),
+                anchor: Some("Backend".into()),
+                text: "A regra é invertida.".into(),
+            },
+            Finding {
+                severity: "grave".into(),
+                anchor: None,
+                text: "Falta a migração.".into(),
+            },
+        ];
+        let comments = vec![critique::render_comment(Kind::Plan, &findings, 1, 3, "")];
+        let plan = decide::plan(1, &comments, &Default::default()).unwrap();
+        v.modal = Some(Modal::Decide(DecideForm::of(&plan)));
+        assert!(v.text_entry_active());
+        // nothing decided: the form stays
+        assert!(matches!(
+            v.handle_key(&key(KeyCode::Enter)),
+            Outcome::Notice(n) if n.contains("nothing was decided")
+        ));
+        v.handle_key(&key(KeyCode::Right)); // the first: accept the risk
+        v.handle_key(&key(KeyCode::Down));
+        v.handle_key(&key(KeyCode::Left)); // the second: the document is right
+        v.handle_key(&key(KeyCode::Down));
+        typed(&mut v, "olhe os dados");
+        v.handle_key(&key(KeyCode::Down));
+        typed(&mut v, "sai na v2");
+        v.handle_key(&key(KeyCode::Enter));
+        let Some(Modal::Confirm { lines, op }) = &v.modal else {
+            panic!("no confirmation: {:?}", v.modal)
+        };
+        let said = lines.join("\n");
+        assert!(said.contains("critique of plan.md of #1"), "{said}");
+        assert!(said.contains("no decision → accept the risk"), "{said}");
+        assert!(said.contains("no decision → document is right"), "{said}");
+        assert!(said.contains("no label changes"), "{said}");
+        let Op::Decide { number: 1, ask } = op else {
+            panic!("{op:?}")
+        };
+        assert_eq!(ask.accept, [plan.findings[0].fingerprint.clone()]);
+        assert_eq!(ask.correct, [plan.findings[1].fingerprint.clone()]);
+        assert_eq!(ask.guidance, Some(Some("olhe os dados".into())));
+        assert_eq!(ask.note.as_deref(), Some("sai na v2"));
+        assert_eq!(ask.kind, Some(Kind::Plan));
+        // the ask is one the pure plan takes
+        assert!(decide::plan(1, &comments, ask).unwrap().changed());
     }
 
     #[test]

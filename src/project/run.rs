@@ -89,6 +89,40 @@ pub struct CritiqueJob {
     pub args: Value,
     pub attempt: u32,
     pub max: u32,
+    /// The Tech Leader's decisions on earlier findings, read from the
+    /// issue: the session reads them, and the gate applies them.
+    pub decisions: critique::Decisions,
+}
+
+/// Why a step did not run: the reason for the operator, and what
+/// spec-wave writes on the issue for the same refusal, when it has a text
+/// for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub message: String,
+    pub comment: Option<String>,
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Refusal {
+            message,
+            comment: None,
+        }
+    }
+}
+
+impl Refusal {
+    /// The comment for the issue: spec-wave's text for this refusal, or
+    /// its text for a failure it has no words for.
+    pub fn qa_plan_comment(&self) -> String {
+        self.comment.clone().unwrap_or_else(|| {
+            format!(
+                "❌ **Falha ao gerar o plano de QA**\n\n```\n{}\n```\n\nA label `{LABEL_QA}` foi removida para destravar o gatilho — adicione-a de novo para tentar outra vez.",
+                self.message
+            )
+        })
+    }
 }
 
 /// What `project run` would do for an item.
@@ -291,6 +325,7 @@ impl<'a> Ctx<'a> {
         if blocked {
             return Ok(Planned::NeedsHuman { kind, attempt, max });
         }
+        let decisions = critique::parse_decisions(&bodies, kind);
         let t = item.item_type.unwrap_or(ItemType::Feature);
         let spec_of = || -> Result<String, String> {
             Ok(self
@@ -336,8 +371,10 @@ impl<'a> Ctx<'a> {
                 "plan": plan,
                 "tech_context": tech_context,
                 "tech_override": tech_override_text,
+                "decisions": critique::decisions_for_prompt(&decisions),
                 "workspace": self.workspace_arg(),
             }),
+            decisions,
             attempt,
             max,
         }))
@@ -533,54 +570,175 @@ impl<'a> Ctx<'a> {
         detail: &Detail,
         snap: &super::Snapshot,
     ) -> Result<Planned, String> {
+        self.qa_plan_checked(item, detail, snap)
+            .map_err(|r| r.message)
+    }
+
+    /// The same, with what spec-wave writes on the issue when the step is
+    /// refused (its `generate-qa-plan.mjs`): the caller posts it when the
+    /// step was asked for by the `spec-wave:qa` label.
+    pub fn qa_plan_checked(
+        &self,
+        item: &Item,
+        detail: &Detail,
+        snap: &super::Snapshot,
+    ) -> Result<Planned, Refusal> {
         use super::qa_plan;
         let n = item.number;
+        let refuse = |message: String, comment: String| Refusal {
+            message,
+            comment: Some(comment),
+        };
         match item.item_type {
             Some(ItemType::Feature) => {}
             Some(ItemType::Story) => {
-                return Err(format!(
-                    "the QA plan is a Feature's, not a Story's: run it on the Feature above #{n}{}. To execute this Story's scenarios: `agent-mux project qa {n}`",
-                    snap.ancestor(n, ItemType::Feature)
-                        .filter(|f| f.number != n)
-                        .map(|f| format!(" (#{})", f.number))
-                        .unwrap_or_default()
+                let feature = snap
+                    .ancestor(n, ItemType::Feature)
+                    .filter(|f| f.number != n)
+                    .map(|f| f.number);
+                return Err(refuse(
+                    format!(
+                        "the QA plan is a Feature's, not a Story's: run it on the Feature above #{n}{}. To execute this Story's scenarios: `agent-mux project qa {n}`",
+                        feature.map(|f| format!(" (#{f})")).unwrap_or_default()
+                    ),
+                    format!(
+                        "ℹ️ **O plano de QA é por Feature, não por Story** (D-QA1). {}\n\nPara **executar** os cenários desta Story: `agent-mux project qa {n}`.",
+                        match feature {
+                            Some(f) => format!(
+                                "Aplique `{LABEL_QA}` na Feature-pai **#{f}** — o plano dela cobre esta Story com seções `## Cenário N — Story #{n}`."
+                            ),
+                            None => format!(
+                                "Não encontrei a Feature-pai desta Story — vincule-a como sub-issue de uma Feature e aplique `{LABEL_QA}` lá."
+                            ),
+                        }
+                    ),
                 ));
             }
             Some(ItemType::Bug) => {
-                return Err(format!(
-                    "a Bug has no QA plan: its QA is the \"Teste de Regressão\" section of its bug.md. Run `agent-mux project qa {n}`"
+                return Err(refuse(
+                    format!(
+                        "a Bug has no QA plan: its QA is the \"Teste de Regressão\" section of its bug.md. Run `agent-mux project qa {n}`"
+                    ),
+                    format!(
+                        "ℹ️ **Bug não gera plano de QA:** o QA de um Bug usa a seção `Teste de Regressão` do próprio `bug.md`. Execute direto: `agent-mux project qa {n}`."
+                    ),
                 ));
             }
             other => {
-                return Err(format!(
-                    "a QA plan is written for a Feature, and #{n} is {}",
-                    other.map_or("an issue with no type", ItemType::as_str)
+                return Err(refuse(
+                    format!(
+                        "a QA plan is written for a Feature, and #{n} is {}",
+                        other.map_or("an issue with no type", ItemType::as_str)
+                    ),
+                    format!(
+                        "ℹ️ **qa-plan não se aplica a {}.** O plano de QA é gerado para **Features** (um arquivo, com cenários por Story).",
+                        other.map_or("este tipo", ItemType::as_str)
+                    ),
                 ));
             }
         }
-        for label in [LABEL_NEEDS_HUMAN, LABEL_CRITIQUE_FAILED] {
+        for (label, remedy) in [
+            (
+                LABEL_NEEDS_HUMAN,
+                "revise os documentos e remova a label (e a `spec-wave:critique-failed`, se houver)",
+            ),
+            (
+                LABEL_CRITIQUE_FAILED,
+                "corrija o documento apontado no comentário 🔎 e remova a label",
+            ),
+        ] {
             if item.has_label(label) {
-                return Err(format!(
-                    "`{label}` is on #{n}: correct the document its 🔎 comment names and remove the label first"
+                return Err(refuse(
+                    format!(
+                        "`{label}` is on #{n}: correct the document its 🔎 comment names and remove the label first"
+                    ),
+                    format!(
+                        "⏸️ **generate-qa-plan parado:** a issue tem a label `{label}` — {remedy}, e reaplique `{LABEL_QA}`."
+                    ),
                 ));
             }
         }
         let dir = doc_dir(ItemType::Feature, &item.title);
-        let need = |file: &str| -> Result<String, String> {
-            let p = format!("{dir}/{file}");
-            self.base_file(&p)?.ok_or_else(|| {
-                format!("`{p}` is not on the default branch: the QA plan comes from the acceptance criteria of the merged spec, and from the plan")
-            })
-        };
-        let (spec, plan) = (need("spec.md")?, need("plan.md")?);
+        // a document that waits for its merge is said as spec-wave's
+        // `awaitingMergeBlock` says it
+        for doc in ["spec", "plan"] {
+            let Some(d) = item.docs.get(doc).filter(|d| d.state.awaiting_merge()) else {
+                continue;
+            };
+            let path = format!("{dir}/{doc}.md");
+            let (message, unblock) = match d.pr {
+                Some(pr) => (
+                    format!(
+                        "`{path}` existe no PR #{pr}, que ainda não foi mergeado — na branch base ele não está."
+                    ),
+                    format!(
+                        "Revise e faça o merge do PR #{pr} (https://github.com/{}/pull/{pr}). Gerar de novo por cima descartaria o que foi revisado.",
+                        self.cfg.hub_repo().slug()
+                    ),
+                ),
+                None => {
+                    let branch = d
+                        .branch
+                        .as_ref()
+                        .map_or("uma branch do spec-wave".to_string(), |b| format!("`{b}`"));
+                    (
+                        format!(
+                            "`{path}` foi commitado em {branch}, mas nenhum Pull Request está aberto para ela — na branch base o documento não está."
+                        ),
+                        format!("Abra o PR de {branch} para a branch base e faça o merge."),
+                    )
+                }
+            };
+            return Err(refuse(
+                format!(
+                    "`{path}` is not on the default branch yet: it waits for its merge{}",
+                    d.pr.map(|p| format!(" (pull request #{p})"))
+                        .unwrap_or_default()
+                ),
+                format!(
+                    "⏸️ **generate-qa-plan parado:** {message}\n\n{unblock}\n\nReaplique `{LABEL_QA}` depois do merge."
+                ),
+            ));
+        }
+        let (spec, plan) = (
+            self.base_file(&format!("{dir}/spec.md"))?,
+            self.base_file(&format!("{dir}/plan.md"))?,
+        );
+        let missing: Vec<&str> = [("spec.md", &spec), ("plan.md", &plan)]
+            .into_iter()
+            .filter(|(_, c)| c.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        if !missing.is_empty() {
+            return Err(refuse(
+                format!(
+                    "`{dir}/{}` is not on the default branch: the QA plan comes from the acceptance criteria of the merged spec, and from the plan",
+                    missing[0]
+                ),
+                format!(
+                    "ℹ️ **Plano de QA não gerado:** falta {} em `{dir}/`. O plano deriva dos critérios de aceite da spec — gere e valide spec/plan primeiro, depois reaplique `{LABEL_QA}`.",
+                    missing
+                        .iter()
+                        .map(|m| format!("`{m}`"))
+                        .collect::<Vec<_>>()
+                        .join(" e ")
+                ),
+            ));
+        }
+        let (spec, plan) = (spec.unwrap_or_default(), plan.unwrap_or_default());
         let stories: Vec<&Item> = snap
             .children_of(n)
             .into_iter()
             .filter(|c| c.item_type == Some(ItemType::Story))
             .collect();
         if stories.is_empty() {
-            return Err(format!(
-                "Feature #{n} has no Story: decompose it first, the plan has scenarios per Story"
+            return Err(refuse(
+                format!(
+                    "Feature #{n} has no Story: decompose it first, the plan has scenarios per Story"
+                ),
+                format!(
+                    "ℹ️ **Plano de QA não gerado:** a Feature não tem Stories (sub-issues). Decomponha primeiro (`spec-wave:decompose`) e reaplique `{LABEL_QA}`."
+                ),
             ));
         }
         // a Story closed as not planned was dropped in a re-scope: the
@@ -605,16 +763,32 @@ impl<'a> Ctx<'a> {
             }
         };
         if let Some(content) = existing {
-            let parsed = qa_plan::parse(&content)
-                .map_err(|e| format!("{e} Corrija `{path}`, ou apague-o para gerar outro."))?;
+            let parsed = qa_plan::parse(&content).map_err(|e| {
+                refuse(
+                    format!("{e} Corrija `{path}`, ou apague-o para gerar outro."),
+                    format!(
+                        "❌ **Não consegui ler o plano de QA.**\n\n```\n{e}\n```\n\nCorrija `{path}` e reaplique `{LABEL_QA}`. Para começar de novo do zero, apague o arquivo."
+                    ),
+                )
+            })?;
             let errors = qa_plan::validate(&parsed, &refs, &content);
             if !errors.is_empty() {
-                return Err(format!(
-                    "`{path}` does not pass the validation, so it was not audited:\n  - {}",
-                    errors.join("\n  - ")
+                return Err(refuse(
+                    format!(
+                        "`{path}` does not pass the validation, so it was not audited:\n  - {}",
+                        errors.join("\n  - ")
+                    ),
+                    format!(
+                        "⚠️ **Plano de QA reprovado na validação determinística** (a crítica adversarial nem chegou a rodar — nada de IA foi gasto):\n\n{}\n\nCorrija `{path}` e reaplique `{LABEL_QA}`.",
+                        errors
+                            .iter()
+                            .map(|e| format!("- {e}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ),
                 ));
             }
-            return self.critique_job(item, detail, Kind::Qa, &content);
+            return Ok(self.critique_job(item, detail, Kind::Qa, &content)?);
         }
         let mut listed = Vec::new();
         for s in stories
@@ -851,11 +1025,35 @@ impl<'a> Ctx<'a> {
     ) -> Result<Report, String> {
         // a result outside the contract is a failed step, never a pass
         let findings = critique::findings_of(result)?;
-        let grave = findings.iter().filter(|f| f.grave()).count();
         let comment = critique::render_comment(job.kind, &findings, job.attempt, job.max, model);
         write::comment(self.tools, self.cfg, item.number, &comment)?;
         let mut r = Report::default();
         r.touched.push(item.number);
+        // the gate counts the grave findings a person did not decide on:
+        // one accepted as a risk, or one the person says is right, was an
+        // explicit decision, kept on the issue
+        let applied = critique::apply_decisions(&findings, &job.decisions, job.kind);
+        if !applied.accepted.is_empty() {
+            let _ = write::add_label(self.tools, self.cfg, item.number, LABEL_RISK_ACCEPTED);
+            let _ = write::comment(
+                self.tools,
+                self.cfg,
+                item.number,
+                &critique::render_risk_accepted(job.kind, &applied.accepted),
+            );
+            r.lines.push(format!(
+                "{} finding(s) accepted as a risk by a person: `{LABEL_RISK_ACCEPTED}` is on #{}",
+                applied.accepted.len(),
+                item.number
+            ));
+        }
+        if !applied.asserted.is_empty() {
+            r.lines.push(format!(
+                "{} finding(s) raised again where a person said the document is right: they do not block",
+                applied.asserted.len()
+            ));
+        }
+        let grave = applied.blocking.len();
         if grave > 0 {
             write::add_label(self.tools, self.cfg, item.number, LABEL_CRITIQUE_FAILED)?;
             if job.kind == Kind::Stories && item.has_label(LABEL_DECOMPOSE_READY) {
@@ -1212,6 +1410,13 @@ mod tests {
         // it is written from the merged spec and plan
         let e = f.ctx().qa_plan_step(&feature, &d, &snap).unwrap_err();
         assert!(e.contains("spec.md` is not on the default branch"), "{e}");
+        assert_eq!(
+            f.ctx()
+                .qa_plan_checked(&feature, &d, &snap)
+                .unwrap_err()
+                .qa_plan_comment(),
+            "ℹ️ **Plano de QA não gerado:** falta `spec.md` e `plan.md` em `docs/features/pedidos/`. O plano deriva dos critérios de aceite da spec — gere e valide spec/plan primeiro, depois reaplique `spec-wave:qa`."
+        );
         f.merge("docs/features/pedidos/spec.md", SPEC);
         f.merge("docs/features/pedidos/plan.md", PLAN);
         // and for the Feature's Stories
@@ -1220,6 +1425,55 @@ mod tests {
             .qa_plan_step(&feature, &d, &qa_snap(vec![feature.clone()]))
             .unwrap_err();
         assert!(e.contains("has no Story"), "{e}");
+        // each refusal carries what spec-wave writes on the issue for it
+        let said = |it: &Item, snap: &super::super::Snapshot| {
+            f.ctx()
+                .qa_plan_checked(it, &d, snap)
+                .unwrap_err()
+                .qa_plan_comment()
+        };
+        assert_eq!(
+            said(&s12, &snap),
+            "ℹ️ **O plano de QA é por Feature, não por Story** (D-QA1). Aplique `spec-wave:qa` na Feature-pai **#1** — o plano dela cobre esta Story com seções `## Cenário N — Story #12`.\n\nPara **executar** os cenários desta Story: `agent-mux project qa 12`."
+        );
+        assert!(said(&bug, &snap).starts_with("ℹ️ **Bug não gera plano de QA:**"));
+        assert_eq!(
+            said(&held, &snap),
+            "⏸️ **generate-qa-plan parado:** a issue tem a label `spec-wave:needs-human` — revise os documentos e remova a label (e a `spec-wave:critique-failed`, se houver), e reaplique `spec-wave:qa`."
+        );
+        assert_eq!(
+            said(&feature, &qa_snap(vec![feature.clone()])),
+            "ℹ️ **Plano de QA não gerado:** a Feature não tem Stories (sub-issues). Decomponha primeiro (`spec-wave:decompose`) e reaplique `spec-wave:qa`."
+        );
+        // a spec that waits for its merge is named with its pull request
+        let mut waiting = feature.clone();
+        waiting.docs.insert(
+            "spec".into(),
+            crate::project::Doc {
+                state: DocState::Pr,
+                path: "docs/features/pedidos/spec.md".into(),
+                pr: Some(40),
+                branch: None,
+            },
+        );
+        let r = f.ctx().qa_plan_checked(&waiting, &d, &snap).unwrap_err();
+        assert!(
+            r.message.contains("waits for its merge (pull request #40)"),
+            "{}",
+            r.message
+        );
+        assert!(
+            r.qa_plan_comment().starts_with("⏸️ **generate-qa-plan parado:** `docs/features/pedidos/spec.md` existe no PR #40, que ainda não foi mergeado")
+                && r.qa_plan_comment().ends_with("Reaplique `spec-wave:qa` depois do merge."),
+            "{}",
+            r.qa_plan_comment()
+        );
+        // a failure spec-wave has no words for gets its general text
+        assert!(
+            Refusal::from("gh said no".to_string())
+                .qa_plan_comment()
+                .starts_with("❌ **Falha ao gerar o plano de QA**\n\n```\ngh said no\n```")
+        );
         assert!(
             f.calls().is_empty(),
             "a refusal asked GitHub nothing: {:?}",
@@ -1479,6 +1733,58 @@ mod tests {
                 .unwrap()
                 .contains("--remove-label spec-wave:critique-failed")
         );
+
+        // a person accepted that finding as a risk: the next critique
+        // reads the decision, raises it again, and it no longer blocks
+        let fp = critique::fingerprint(Kind::Plan, Some("Backend"), "inverte o consentimento");
+        let mut decided = d.clone();
+        decided.comments.push(crate::project::github::Comment {
+            body: critique::render_decisions_comment(
+                Kind::Plan,
+                &[critique::Decision {
+                    fingerprint: fp,
+                    disposition: critique::DISPOSITION_ACCEPT.into(),
+                    anchor: Some("Backend".into()),
+                    summary: Some("inverte o consentimento".into()),
+                    note: Some("sai na v2".into()),
+                }],
+                Some("olhe os dados"),
+                None,
+            ),
+            author: "ana".into(),
+        });
+        let bodies: Vec<String> = decided.comments.iter().map(|c| c.body.clone()).collect();
+        let mut next = job.clone();
+        next.decisions = critique::parse_decisions(&bodies, Kind::Plan);
+        next.args["decisions"] = json!(critique::decisions_for_prompt(&next.decisions));
+        let told = next.args["decisions"].as_str().unwrap();
+        assert!(told.contains("ACEITOS COMO RISCO conhecido"), "{told}");
+        assert!(told.contains("olhe os dados"), "{told}");
+        let before = f.calls().len();
+        let r = f.ctx().finish_critique(&it, &next, &grave, "").unwrap();
+        assert!(
+            r.lines[0].contains("1 finding(s) accepted as a risk"),
+            "{:?}",
+            r.lines
+        );
+        assert!(r.lines[1].contains("is clean"), "{:?}", r.lines);
+        let calls = f.calls()[before..].to_vec();
+        assert!(calls[0].contains("verdict=grave"), "{calls:#?}");
+        assert_eq!(
+            calls[1],
+            "issue edit 1 -R acme/hub --add-label spec-wave:risk-accepted "
+        );
+        assert!(
+            calls[2].contains("<!-- spec-wave:risk-accepted kind=plan -->"),
+            "{calls:#?}"
+        );
+        assert!(calls[2].contains("Justificativa: sai na v2"), "{calls:#?}");
+        assert!(
+            calls[3].contains("--remove-label spec-wave:critique-failed"),
+            "{calls:#?}"
+        );
+        // with no decision the job carries none
+        assert_eq!(job.args["decisions"], "");
 
         // the models spec-wave's file asks for
         assert_eq!(

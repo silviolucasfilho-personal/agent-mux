@@ -1,11 +1,11 @@
 //! Schema DDL, versioned through `PRAGMA user_version`. Migrations are
 //! append-only: never edit a shipped entry, add a new one.
 
-pub const SCHEMA_VERSION: i32 = 31;
+pub const SCHEMA_VERSION: i32 = 32;
 
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32,
 ];
 
 // Preserve historical IDs and score targets; rebuilding a legacy session
@@ -1626,5 +1626,22 @@ CREATE TABLE IF NOT EXISTS project_dispatches (
   log          TEXT,
   updated_ns   INTEGER NOT NULL,
   PRIMARY KEY (hub, item)
+);
+"#;
+
+// v32: where each Project item was seen (Projects spec §42.11). GitHub
+// keeps no history of a board's custom field, so agent-mux keeps its
+// own: the first and the last read that saw an item at a stage. It is
+// what this machine saw, as often as it read the Project, and nothing
+// GitHub knows; the Observability screen measures the time an item
+// waited in Ready from it.
+const V32: &str = r#"
+CREATE TABLE IF NOT EXISTS project_stage_seen (
+  hub       TEXT NOT NULL,
+  item      INTEGER NOT NULL,
+  stage     TEXT NOT NULL,
+  first_ns  INTEGER NOT NULL,
+  last_ns   INTEGER NOT NULL,
+  PRIMARY KEY (hub, item, stage)
 );
 "#;

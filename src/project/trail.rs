@@ -33,7 +33,8 @@ pub const REPORT_VERSION: u32 = 1;
 // ------------------------------------------------------------------ settings
 
 /// `qa.lead` of the Project's file, with spec-wave's defaults. The
-/// container keys are not read: agent-mux runs each target in a worktree.
+/// container keys are `project::container`'s: a target runs in a
+/// worktree unless the cycle is run with `--container`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub max_parallel: usize,

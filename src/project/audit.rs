@@ -541,7 +541,140 @@ pub struct Overlap {
     pub hits: Vec<Hit>,
 }
 
-/// spec-wave's `auditMilestone` result, key for key (less `semDono`).
+/// A modelling decision of `tech_context.yml` that nobody creates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unowned {
+    pub recurso: String,
+    /// `sem-campo` (no `criada_por:`) or `sem-dono` (it says `SEM DONO`).
+    pub motivo: String,
+}
+
+/// Where spec-wave keeps the technical context, in the hub.
+pub const TECH_CONTEXT_PATH: &str = ".github/config/tech_context.yml";
+
+/// A YAML scalar as written: its quotes and a trailing comment dropped.
+fn yaml_scalar(raw: &str) -> String {
+    let t = raw.trim();
+    for q in ['"', '\''] {
+        if let Some(rest) = t.strip_prefix(q)
+            && let Some(end) = rest.find(q)
+        {
+            return rest[..end].to_string();
+        }
+    }
+    match t.find(" #") {
+        Some(at) => t[..at].trim().to_string(),
+        None if t.starts_with('#') => String::new(),
+        None => t.to_string(),
+    }
+}
+
+/// `key: value` of one line, when it is one.
+fn yaml_pair(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    if t.starts_with('#') {
+        return None;
+    }
+    let (k, v) = t.split_once(':')?;
+    let key = yaml_scalar(k);
+    (!key.is_empty() && !key.contains(' ')).then(|| (key, yaml_scalar(v)))
+}
+
+/// spec-wave's `unownedDecisions`: the entries of `decisoes_de_modelagem`
+/// that declare no `criada_por:`, or declare `SEM DONO`. The section is
+/// optional, and a file without it has nothing to report.
+///
+/// The file is YAML and agent-mux has no YAML reader, so this reads the
+/// two shapes spec-wave accepts as they are written in a block: a list of
+/// maps (`- recurso: …` with its keys under it, or `- {recurso: …}` on
+/// one line) and a map of maps (`<name>:` with its keys under it). An
+/// entry that is not a map is skipped, as there. Anything else in the
+/// file is not looked at.
+pub fn unowned_decisions(yaml: &str) -> Vec<Unowned> {
+    let mut lines = yaml.lines();
+    // the section: a key at the left edge
+    if !lines.by_ref().any(|l| {
+        l.strip_prefix("decisoes_de_modelagem:")
+            .is_some_and(|rest| yaml_scalar(rest).is_empty())
+    }) {
+        return Vec::new();
+    }
+    let block: Vec<&str> = lines
+        .take_while(|l| {
+            l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t') || l.starts_with('#')
+        })
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let Some(edge) = block.iter().map(|l| indent(l)).min() else {
+        return Vec::new();
+    };
+    // each entry: the map's own key (a map of maps), and its pairs;
+    // `None` pairs is an entry that is not a map
+    type Pairs = Vec<(String, String)>;
+    let mut entries: Vec<(Option<String>, Option<Pairs>)> = Vec::new();
+    for line in block {
+        let t = line.trim_start();
+        if indent(line) == edge {
+            if let Some(item) = t.strip_prefix('-') {
+                let item = item.trim();
+                if let Some(flow) = item.strip_prefix('{') {
+                    let inner = flow.trim_end().trim_end_matches('}');
+                    entries.push((None, Some(inner.split(',').filter_map(yaml_pair).collect())));
+                } else {
+                    entries.push((None, yaml_pair(item).map(|p| vec![p])));
+                }
+            } else if let Some((key, value)) = yaml_pair(t) {
+                entries.push((Some(key), value.is_empty().then(Vec::new)));
+            }
+        } else if let Some((_, Some(pairs))) = entries.last_mut()
+            && let Some(pair) = yaml_pair(t)
+        {
+            pairs.push(pair);
+        } else if let Some((None, pairs @ None)) = entries.last_mut()
+            && let Some(pair) = yaml_pair(t)
+        {
+            // `-` alone on its line, the map under it
+            *pairs = Some(vec![pair]);
+        }
+    }
+    let norm = |s: &str| -> String {
+        s.chars()
+            .map(critique::fold)
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let mut out = Vec::new();
+    for (i, (key, pairs)) in entries.into_iter().enumerate() {
+        let Some(pairs) = pairs else { continue };
+        let get = |k: &str| {
+            pairs
+                .iter()
+                .find(|(name, value)| name == k && !value.is_empty())
+                .map(|(_, v)| v.clone())
+        };
+        let recurso = get("recurso")
+            .or_else(|| get("nome"))
+            .or_else(|| get("tabela"))
+            .or(key)
+            .unwrap_or_else(|| format!("item {}", i + 1));
+        let owner = get("criada_por").unwrap_or_default();
+        let motivo = if owner.trim().is_empty() {
+            "sem-campo"
+        } else if norm(owner.trim()) == "sem dono" {
+            "sem-dono"
+        } else {
+            continue;
+        };
+        out.push(Unowned {
+            recurso,
+            motivo: motivo.to_string(),
+        });
+    }
+    out
+}
+
+/// spec-wave's `auditMilestone` result, key for key.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Audit {
@@ -555,6 +688,8 @@ pub struct Audit {
     pub inexistentes: Vec<DeadRefs>,
     pub nao_rastreaveis: Vec<Untraceable>,
     pub sobreposicoes: Vec<Overlap>,
+    /// Filled by the command from the hub's `tech_context.yml`.
+    pub sem_dono: Vec<Unowned>,
 }
 
 /// The whole audit. `missing_refs` are the `#N` GitHub said do not exist.
@@ -756,6 +891,17 @@ pub fn audit_verdict(a: &Audit) -> AuditVerdict {
                 .join(", ")
         ));
     }
+    for d in &a.sem_dono {
+        avisos.push(format!(
+            "tech_context: the modelling decision \"{}\" {}",
+            d.recurso,
+            if d.motivo == "sem-dono" {
+                "says SEM DONO: decide who creates it before the milestone is planned."
+            } else {
+                "has no `criada_por:`: name the Feature that creates the resource, or `SEM DONO`."
+            }
+        ));
+    }
     let status = if !materiais.is_empty() {
         "problema"
     } else if !avisos.is_empty() {
@@ -882,6 +1028,72 @@ pub fn add_set_findings(verdict: &mut AuditVerdict, findings: &[SetFinding]) {
     } else if !verdict.avisos.is_empty() {
         verdict.status = "aviso";
     }
+}
+
+/// The last set critique of a milestone, kept under the scratch folder
+/// so the Milestones screen's Audit tab shows what the command printed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct KeptCritique {
+    pub at_ns: i64,
+    pub model: String,
+    /// How many specs it read against each other.
+    pub specs: usize,
+    pub findings: usize,
+    /// The comment, as the command prints it.
+    pub markdown: String,
+}
+
+fn kept_path(scratch: &Path, hub: &str, milestone: u64) -> std::path::PathBuf {
+    let hub: String = hub
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    scratch
+        .join("audits")
+        .join(format!("{hub}-m{milestone}-critique.json"))
+}
+
+/// Keeps a milestone's set critique, replacing the one before it.
+pub fn keep_critique(
+    scratch: &Path,
+    hub: &str,
+    milestone: u64,
+    kept: &KeptCritique,
+) -> Result<(), String> {
+    let at = kept_path(scratch, hub, milestone);
+    if let Some(dir) = at.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(kept).map_err(|e| e.to_string())?;
+    std::fs::write(&at, text).map_err(|e| format!("{}: {e}", at.display()))
+}
+
+/// The set critique kept for a milestone, when one ran on this machine.
+pub fn kept_critique(scratch: &Path, hub: &str, milestone: u64) -> Option<KeptCritique> {
+    let text = std::fs::read_to_string(kept_path(scratch, hub, milestone)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The kept set critique for the Audit tab: when it ran, then its comment.
+pub fn kept_critique_lines(kept: &KeptCritique) -> Vec<String> {
+    let mut out = vec![
+        String::new(),
+        format!(
+            "Set critique of {} · {} spec(s) · {} finding(s) · {} (nothing was posted)",
+            crate::tracing::cli::fmt_time(kept.at_ns),
+            kept.specs,
+            kept.findings,
+            if kept.model.is_empty() {
+                "model not recorded"
+            } else {
+                kept.model.as_str()
+            }
+        ),
+        String::new(),
+    ];
+    out.extend(kept.markdown.lines().map(|l| format!("  {l}")));
+    out
 }
 
 /// The set critique as a comment for the issues of both ends of each
@@ -1414,6 +1626,7 @@ mod tests {
             "inexistentes",
             "naoRastreaveis",
             "sobreposicoes",
+            "semDono",
         ] {
             assert!(j.get(key).is_some(), "{key}");
         }
@@ -1532,5 +1745,85 @@ mod tests {
         }
         assert_eq!(list_repo_files(root), ["a.rs", "src/pedidos/cadastro.ts"]);
         assert!(list_repo_files(&root.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn a_set_critique_is_kept_per_milestone_and_read_back_for_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(kept_critique(dir.path(), "acme/hub", 3).is_none());
+        let kept = KeptCritique {
+            at_ns: 1_700_000_000_000_000_000,
+            model: "sonnet".into(),
+            specs: 3,
+            findings: 1,
+            markdown: "🔎 **Crítica**\n\n- **#1 × #2** — o teto".into(),
+        };
+        keep_critique(dir.path(), "acme/hub", 3, &kept).unwrap();
+        assert_eq!(
+            kept_critique(dir.path(), "acme/hub", 3).as_ref(),
+            Some(&kept)
+        );
+        // another milestone, or another hub, has none
+        assert!(kept_critique(dir.path(), "acme/hub", 4).is_none());
+        assert!(kept_critique(dir.path(), "acme/other", 3).is_none());
+        let lines = kept_critique_lines(&kept);
+        assert!(lines[1].starts_with("Set critique of "), "{lines:?}");
+        assert!(lines[1].contains("3 spec(s) · 1 finding(s) · sonnet (nothing was posted)"));
+        assert_eq!(lines.last().unwrap(), "  - **#1 × #2** — o teto");
+    }
+
+    #[test]
+    fn a_modelling_decision_nobody_creates_is_listed() {
+        // a list of maps, as spec-wave's template writes it
+        let list = "stack: node\n\n# shared\ndecisoes_de_modelagem:\n  - recurso: \"custo_canal\"\n    decisao: \"Tabela própria: 4 features\"\n    criada_por: \"SEM DONO\"\n  - nome: tarifas   # a comment\n    criada_por: \'#42\'\n  - tabela: limites\n    decisao: x\n  - so um texto\n  - {recurso: fila, criada_por: sem  dono}\n  -\n    decisao: sem nome\n    criada_por: Sem Dono\noutra_chave:\n  - recurso: fora\n";
+        let found = unowned_decisions(list);
+        assert_eq!(
+            found
+                .iter()
+                .map(|u| (u.recurso.as_str(), u.motivo.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("custo_canal", "sem-dono"),
+                ("limites", "sem-campo"),
+                // `sem  dono` is not the literal: it is an owner's name
+                ("item 6", "sem-dono"),
+            ]
+        );
+        // a map of maps: the key names the resource
+        let map = "decisoes_de_modelagem:\n  custo_canal:\n    decisao: x\n    criada_por: SEM DONO\n  tarifas:\n    criada_por: FT-01.7\n  limites:\n    decisao: y\n";
+        assert_eq!(
+            unowned_decisions(map)
+                .iter()
+                .map(|u| (u.recurso.as_str(), u.motivo.as_str()))
+                .collect::<Vec<_>>(),
+            [("custo_canal", "sem-dono"), ("limites", "sem-campo")]
+        );
+        // no section, a commented one, or one that is not a block: nothing
+        for none in [
+            "stack: node\n",
+            "# decisoes_de_modelagem:\n#   - recurso: x\n",
+            "decisoes_de_modelagem: nenhuma\n",
+            "decisoes_de_modelagem:\nstack: node\n",
+            "",
+        ] {
+            assert!(unowned_decisions(none).is_empty(), "{none}");
+        }
+        // the verdict: a warning each, never a problem
+        let a = Audit {
+            sem_dono: found,
+            ..Default::default()
+        };
+        let v = audit_verdict(&a);
+        assert_eq!(v.status, "aviso");
+        assert!(
+            v.avisos[0].contains("\"custo_canal\" says SEM DONO"),
+            "{:?}",
+            v.avisos
+        );
+        assert!(
+            v.avisos[1].contains("\"limites\" has no `criada_por:`"),
+            "{:?}",
+            v.avisos
+        );
     }
 }

@@ -430,3 +430,186 @@ fn a_dispatch_addressed_to_this_login_is_taken_once() {
         1
     );
 }
+
+#[test]
+fn an_extra_track_has_its_own_cards_and_its_own_runner() {
+    let f = fx("exit 1");
+    std::fs::create_dir_all(f.root.join("home")).unwrap();
+    std::fs::write(
+        f.hub.join(".spec-wave.json"),
+        r#"{"owner":"acme","repo":"hub","devAgent":{"queues":["dev-agent-b"]}}"#,
+    )
+    .unwrap();
+    // a track the file does not declare is refused, and leaves no card
+    let (ok, out) = fleet_cmd(&f, &["dispatch", "12", "--queue", "nope"]);
+    assert!(!ok && out.contains("is not in `devAgent.queues`"), "{out}");
+    assert!(row(&f).is_none());
+
+    let (ok, out) = fleet_cmd(&f, &["dispatch", "12", "--queue", "dev-agent-b"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("track dev-agent-b"), "{out}");
+    assert!(out.contains("fleet run --queue dev-agent-b"), "{out}");
+    assert_eq!(row(&f).unwrap().target, "fleet:dev-agent-b");
+
+    // the default runner leaves that card to its track
+    let (ok, out) = fleet_cmd(&f, &["fleet", "run", "--once", "--poll", "1"]);
+    assert!(ok && out.contains("nothing is left to run"), "{out}");
+    assert!(!f.root.join("runs").exists());
+    assert_eq!(row(&f).unwrap().state, State::Queued);
+
+    // its own runner takes it
+    let (ok, out) = fleet_cmd(
+        &f,
+        &[
+            "fleet",
+            "run",
+            "--once",
+            "--queue",
+            "dev-agent-b",
+            "--max-failures",
+            "1",
+            "--poll",
+            "1",
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains(", track dev-agent-b"), "{out}");
+    assert!(
+        out.contains("taking issues labelled `spec-wave:dev-agent-b`"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(row(&f).unwrap().state, State::Blocked);
+    let (ok, out) = fleet_cmd(&f, &["fleet", "status"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("runner of the track dev-agent-b (`spec-wave:dev-agent-b`): not going"),
+        "{out}"
+    );
+}
+
+/// A run that fails each time, and opens one more pull request for #12 on
+/// each of its first `progress` runs.
+fn rounds_fx(progress: usize) -> Fx {
+    let f = fx("exit 1");
+    std::fs::create_dir_all(f.root.join("home")).unwrap();
+    script(
+        &f.root.join("bin/gh"),
+        &format!(
+            r#"#!/bin/sh
+d='{}'
+case "$*" in
+  "api user"*) echo ana ;;
+  *"issue(number:"*) cat "$d/nodes.json" ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+            f.root.display()
+        ),
+    );
+    let pull = |n: usize| {
+        format!(
+            r#"{{"number":{n},"url":"https://github.com/acme/hub/pull/{n}","state":"OPEN","isDraft":true,"headRefName":"story/{n}","baseRefName":"main","reviewDecision":"","repository":{{"nameWithOwner":"acme/hub"}}}}"#
+        )
+    };
+    let nodes = |k: usize| {
+        format!(
+            r#"{{"data":{{"repository":{{"i12":{{"id":"I_12","number":12,"title":"[STORY] Ver pedidos","state":"OPEN","body":"","labels":{{"nodes":[{{"name":"[STORY]"}}]}},"projectItems":{{"nodes":[]}},"closedByPullRequestsReferences":{{"nodes":[{}]}}}}}}}}}}"#,
+            (1..=k).map(pull).collect::<Vec<_>>().join(",")
+        )
+    };
+    for k in 0..=progress {
+        std::fs::write(f.root.join(format!("nodes-{k}.json")), nodes(k)).unwrap();
+    }
+    std::fs::write(f.root.join("nodes.json"), nodes(0)).unwrap();
+    script(
+        &f.root.join("run"),
+        &format!(
+            r#"#!/bin/sh
+d='{}'
+printf '%s\n' "$*" >> "$d/runs"
+k=$(wc -l < "$d/runs" | tr -d ' ')
+[ -f "$d/nodes-$k.json" ] && cp "$d/nodes-$k.json" "$d/nodes.json"
+echo 'not delivered: a Story is still pending'
+exit 1
+"#,
+            f.root.display()
+        ),
+    );
+    f
+}
+
+fn run_count(f: &Fx) -> usize {
+    std::fs::read_to_string(f.root.join("runs"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn a_round_that_delivers_part_goes_again_and_counts_no_failure() {
+    // two rounds each open a pull request; the third opens none: a failure
+    let f = rounds_fx(2);
+    let (ok, out) = fleet_cmd(
+        &f,
+        &[
+            "fleet",
+            "run",
+            "--once",
+            "--dispatch",
+            "12",
+            "--max-failures",
+            "1",
+            "--poll",
+            "1",
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("round 1 delivered part of it"), "{out}");
+    assert!(out.contains("round 2 delivered part of it"), "{out}");
+    assert_eq!(run_count(&f), 3, "{out}");
+    let d = row(&f).unwrap();
+    assert_eq!((d.state, d.failures), (State::Blocked, 1), "{out}");
+    assert!(
+        d.reason.as_deref().unwrap().contains("1 run(s) failed"),
+        "{:?}",
+        d.reason
+    );
+}
+
+#[test]
+fn rounds_stop_at_their_ceiling_with_work_still_pending() {
+    let f = rounds_fx(5);
+    let (ok, out) = fleet_cmd(
+        &f,
+        &[
+            "fleet",
+            "run",
+            "--once",
+            "--dispatch",
+            "12",
+            "--max-rounds",
+            "2",
+            "--poll",
+            "1",
+        ],
+    );
+    assert!(ok, "{out}");
+    assert_eq!(run_count(&f), 2, "{out}");
+    let d = row(&f).unwrap();
+    assert_eq!((d.state, d.failures), (State::Blocked, 0), "{out}");
+    assert!(
+        d.reason
+            .as_deref()
+            .unwrap()
+            .contains("2 rounds ran and work is still pending"),
+        "{:?}",
+        d.reason
+    );
+}

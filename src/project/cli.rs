@@ -2,7 +2,7 @@
 //! a Project. Phase 1: every command reads.
 
 use super::config::{self, ProjectConfig};
-use super::contract::stage_plain;
+use super::contract::{LABEL_QA, stage_plain};
 use super::next::{self, Decision};
 use super::run::{self as steps, Planned};
 use super::{DocState, Item, ItemType, Snapshot, doctor, ops, order, snapshot, stage, store};
@@ -13,15 +13,28 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "agent-mux project — a spec-wave repository's work items, read from GitHub
 
-  agent-mux project init [--repo <owner/repo>] [--title T] [--board N] [--skip-project] [--skip-labels] [--provider P] [--model M] [--yes]
+  agent-mux project init [--repo <owner/repo>] [--title T] [--board N] [--skip-project] [--skip-labels] [--provider P] [--model M] [--workflows] [--no-tech-context] [--yes]
         make the repository in this folder a spec-wave repository: the board with
         the Etapa field and its twelve stages, the flow's labels and a new
         .spec-wave.json in spec-wave's own shape. Without --yes it reads and says
         what it would do. Nothing that exists is changed: a label or a field that
         is there stays as it is, a folder with the file is refused, and --board N
-        adopts a board (also how a run that stopped is finished)
-  agent-mux project init --role code --hub <owner/repo> [--repo <owner/repo>] [--yes]
-        a code repository of a hub: only the file is written
+        adopts a board (also how a run that stopped is finished). A hub also gets
+        the scaffold of .github/config/tech_context.yml when it has none, and with
+        --workflows spec-wave's Actions and issue templates, all in the checkout
+  agent-mux project init --role code --hub <owner/repo> [--repo <owner/repo>] [--workflows] [--yes]
+        a code repository of a hub: only the file is written (and, with
+        --workflows, its two dispatchers)
+  agent-mux project files [--workflows] [--no-tech-context] [--yes]
+        spec-wave's own files in a repository that has .spec-wave.json: without
+        --yes, what each would be (write, there, differs, kept). It writes only a
+        file that is absent, in the checkout, and replaces none
+  agent-mux project update|refresh|mode|uninstall|repo […]
+  agent-mux project spec-wave <command> […]
+        spec-wave's own commands, run by its own CLI in the folder of the file:
+        they change .spec-wave.json, the installed workflows, the board's options
+        or the repository variable, which agent-mux never changes itself. The CLI
+        is `spec-wave` on PATH, else `npx @spec-wave/cli@<the file's version>`
 
   agent-mux project doctor [--json]          what can be read, and what to fix
   agent-mux project sync                     read the Project from GitHub into the cache
@@ -42,11 +55,21 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
   agent-mux project triage accept <n> [--severity P]
   agent-mux project triage reject <n> --reason \"…\"
   agent-mux project triage duplicate <n> --of <original>
-  agent-mux project edit <n> [--title \"…\"] [--priority P|none] [--milestone M|none] [--body-file F] [--yes]
-        change an issue's title (its [TYPE] tag stays), priority (the label and the
-        board's field), milestone (by number or title) or description (the whole
-        text of a file; - reads it from the input). Without --yes it reads the issue
-        and says what would change
+  agent-mux project edit <n> [--title \"…\"] [--type T] [--priority P|none] [--area A|none] [--milestone M|none [--create-milestone]]
+                             [--assignee a,b|none] [--add-label x,y] [--remove-label z] [--body-file F] [--yes]
+        change an issue: its title (the [TYPE] tag stays), its type (the tag, the
+        label and the board's field), priority and area (the board's fields, and
+        the description's Metadados lines when it has them), milestone (by number
+        or title; --create-milestone makes one nobody has), assignees (the whole
+        list), other labels, or description (the whole text of a file; - reads it
+        from the input). Without --yes it reads the issue and says what would change
+  agent-mux project decide <n> [--kind spec|plan|stories|bug|qa] [--accept f1,f2] [--correct f3] [--clear f4] [--note \"…\"] [--guidance \"…\"|none] [--yes]
+        a person's decisions on the findings of the last critique: alone, it lists
+        them with their fingerprints. --accept takes a finding as a known risk,
+        --correct says the document is right, --clear takes a decision back, and
+        --guidance is an instruction for the next critique. --yes writes them as
+        one comment on the issue; the next critique reads it, and a decided
+        finding no longer blocks
   agent-mux project advance [--yes]
         the board moves the pull requests already justify; without --yes, only the plan
 
@@ -60,7 +83,7 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
         the folders of the code repositories an item changes (a Feature gathers its
         Stories'): `map` only says where each is; `prepare` clones the ones missing
         under the hub's .spec-wave/repos and writes .spec-wave/workspace-<n>.json
-  agent-mux project dispatch <n> [--harness H] [--to <login>]
+  agent-mux project dispatch <n> [--harness H] [--to <login>] [--queue Q]
         hand an item to the fleet: its card goes to WIP and a run starts when a
         slot is free and `project fleet run` is going. With --to, it is handed to
         that developer by a comment on the issue, and their fleet runs it
@@ -69,9 +92,13 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
   agent-mux project fleet status [--json]
         the slots, each dispatched item's card, and who holds which item (the
         claims on the hub's remote, this machine's and anyone else's)
-  agent-mux project fleet run [--once] [--dispatch <n>] [--max-runs N] [--max-failures N] [--poll SECONDS] [--label] [--delivery pr-stack|agent]
+  agent-mux project fleet run [--once] [--dispatch <n>] [--queue Q] [--max-runs N] [--max-failures N] [--max-rounds N] [--poll SECONDS] [--label] [--delivery pr-stack|agent]
         run the dispatched items, at most N at a time (3), each as `project run <n>`
-        under a lease on the hub's remote; --once ends when nothing is left to run
+        under a lease on the hub's remote; --once ends when nothing is left to run.
+        --queue runs an extra track declared in `devAgent.queues` of .spec-wave.json:
+        its label `spec-wave:<Q>`, its own cards and its own runner beside the
+        default one. A run that fails after delivering part of its work goes
+        again as a new round with no failure counted, up to --max-rounds (8)
 
   agent-mux project qa <n> [--only a,b] [--severity P] [--harness H] [--dry-run]
         run the QA scenarios of a Story, of a Feature's pending Stories, or a Bug's
@@ -84,12 +111,15 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
   agent-mux project qa-trail plan <milestone> [--harness H] [--critic H] [--dry-run]
         the QA of a milestone, by its number or title: write and audit the QA plan
         of each Feature that has none (the qa-plan step), and say which are ready
-  agent-mux project qa-trail run <milestone> [--only f1,f2] [--max-cycles N] [--parallel N] [--harness H] [--dry-run]
+  agent-mux project qa-trail run <milestone> [--only f1,f2] [--max-cycles N] [--parallel N] [--harness H] [--dry-run] [--container [--image I] [--container-command \"…\"]]
         one cycle: `project qa` on every Feature of the milestone that is in QA,
         each a process of its own, only when all of them are qa-ready. Writes the
         cycle's report (a pull request under docs/qa/) and the block in the
         milestone's description. A later cycle tests only what may have changed
-        (a Bug closed, a blocked scenario) and refuses to start when nothing did
+        (a Bug closed, a blocked scenario) and refuses to start when nothing did.
+        --container runs each target in a container of its own (docker), from the
+        image of `qa.lead.container.image` or --image, in place of a worktree
+        here; the image must hold what runs inside (`agent-mux project qa`)
   agent-mux project qa-trail report <milestone> [--cycle N] [--json]
         print a cycle's report, the last one by default
 
@@ -119,7 +149,7 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
         and every line tools read; --yes replaces the issue's description with the
         proposal that is waiting, unless the description changed since
 
-  agent-mux project run <n> [--step spec|plan|bug|critique|validate|build|fix|fix-pr|qa-plan] [--harness H] [--critic H] [--dry-run] [--apply] [--ignore-dependencies] [--keep-drafts] [--delivery pr-stack|agent]
+  agent-mux project run <n> [--step spec|plan|bug|critique|validate|build|fix|fix-pr|qa-plan] [--harness H] [--critic H] [--dry-run] [--apply] [--ignore-dependencies] [--keep-drafts] [--delivery pr-stack|agent] [--engine own|actions [--wait SECONDS] [--no-wait]]
         run the item's next document step: a read-only session writes the document,
         agent-mux publishes it by pull request and comments on the issue; a plan and
         a bug document are then audited by a second session; a decomposition is
@@ -139,6 +169,10 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
         Story) from the merged spec and plan, agent-mux validates it and publishes it
         by pull request, and a second session audits it; a clean audit adds
         spec-wave:qa-ready. A plan that is already there is audited as it is
+        --engine actions (or `engine = \"actions\"` under [project] in the settings):
+        a document step is the repository's own Action. agent-mux applies the step's
+        trigger label, follows the workflow run it starts for up to --wait seconds
+        (1800), and runs no session; --no-wait only applies the label
         --step fix-pr on a Story or Bug with an open pull request: a session fixes
         what the open review comments ask for on the pull request's branch, a
         second one reviews the fixes, and agent-mux pushes them, answers each
@@ -190,6 +224,22 @@ const VALUE_FLAGS: &[&str] = &[
     "--max-cycles",
     "--cycle",
     "--parallel",
+    "--assignee",
+    "--assignees",
+    "--add-label",
+    "--remove-label",
+    "--kind",
+    "--accept",
+    "--correct",
+    "--clear",
+    "--note",
+    "--guidance",
+    "--queue",
+    "--max-rounds",
+    "--engine",
+    "--wait",
+    "--image",
+    "--container-command",
 ];
 
 struct Args {
@@ -378,6 +428,11 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
     let a = Args::parse(rest);
     match args.first().map(String::as_str) {
         Some("init") => cmd_init(&a),
+        Some("files") => cmd_files(&a),
+        Some(c @ ("update" | "refresh" | "mode" | "uninstall" | "repo")) => {
+            cmd_spec_wave(Some(c), rest)
+        }
+        Some("spec-wave") => cmd_spec_wave(None, rest),
         Some("doctor") => cmd_doctor(&a),
         Some("sync") => cmd_sync(&a),
         Some("ls") | Some("list") => cmd_ls(&a),
@@ -445,6 +500,7 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
             )
         }),
         Some("edit") => cmd_edit(&a),
+        Some("decide") => cmd_decide(&a),
         Some("advance") => cmd_advance(&a),
         Some("merge") => cmd_merge(&a),
         Some("run") => cmd_run(&a).await,
@@ -565,6 +621,38 @@ fn cmd_edit(a: &Args) -> anyhow::Result<()> {
         milestone: a.value("--milestone").map(Edit::value),
         body,
         body_base: None,
+        item_type: match a.value("--type") {
+            None => None,
+            Some(raw) => Some(ItemType::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "\"{raw}\" is not a type; one of: {}",
+                    ItemType::ALL
+                        .iter()
+                        .map(|t| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?),
+        },
+        assignees: a
+            .value("--assignee")
+            .or(a.value("--assignees"))
+            .map(Edit::list),
+        // an area is written as spec-wave writes it: `backend` means Backend
+        area: a.value("--area").map(|raw| {
+            Edit::value(raw).map(|v| {
+                super::contract::AREAS
+                    .iter()
+                    .find(|x| x.eq_ignore_ascii_case(&v))
+                    .map_or(v.clone(), |x| x.to_string())
+            })
+        }),
+        add_labels: a.value("--add-label").map(Edit::list).unwrap_or_default(),
+        remove_labels: a
+            .value("--remove-label")
+            .map(Edit::list)
+            .unwrap_or_default(),
+        create_milestone: a.flag("--create-milestone"),
     };
     let write = a.flag("--yes") && !a.flag("--dry-run");
     write_cmd(a, |ops, _| {
@@ -581,6 +669,164 @@ fn cmd_edit(a: &Args) -> anyhow::Result<()> {
             return Ok(report);
         }
         let done = ops.edit_write(&plan)?;
+        report.lines.extend(done.lines);
+        report.touched = done.touched;
+        Ok(report)
+    })
+}
+
+/// A document step run by the repository's Action: the trigger label is
+/// applied, and the workflow run it starts is followed to its end. No
+/// session runs here and nothing else is written.
+fn run_by_action(a: &Args, e: &Env, n: u64, label: &str, what: &str) -> anyhow::Result<()> {
+    use super::actions::{self, Verdict};
+    use std::time::Duration;
+    let hub = e.cfg.hub_repo().slug();
+    if e.cfg.execution == super::config::ExecutionMode::Local {
+        anyhow::bail!(
+            "the engine is `actions`, and `execution.mode` is `local` in .spec-wave.json: no workflow answers a label there. Run it with `--engine own`, or arm the workflows (spec-wave's `mode`)"
+        );
+    }
+    if a.flag("--dry-run") {
+        println!("  next: {what}, by the repository's Action");
+        println!("  the label `{label}` would be applied to #{n}, and its workflow run followed");
+        return Ok(());
+    }
+    let seconds = |flag: &str, default: u64| -> anyhow::Result<u64> {
+        match a.value(flag) {
+            Some(v) => v
+                .parse()
+                .map_err(|_| anyhow::anyhow!("{flag} takes a number of seconds")),
+            None => Ok(default),
+        }
+    };
+    let wait = Duration::from_secs(seconds("--wait", 1800)?);
+    // the runs that are there now are not this label's
+    let before: Vec<u64> = actions::runs(&e.tools, &e.cfg)
+        .map_err(|x| {
+            anyhow::anyhow!("the workflow runs of {hub} were not read, so nothing was started: {x}")
+        })?
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    super::write::add_label(&e.tools, &e.cfg, n, label).map_err(|x| anyhow::anyhow!(x))?;
+    println!("  {what}: `{label}` is on #{n}; the repository's Action takes it from here");
+    if a.flag("--no-wait") {
+        let _ = refresh_touched(&e.conn, &e.tools, &e.cfg, &[n]);
+        return Ok(());
+    }
+    // a test shortens the pace
+    let ms = |name: &str, default: u64| {
+        Duration::from_millis(
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default),
+        )
+    };
+    let verdict = actions::follow(
+        &e.tools,
+        &e.cfg,
+        &before,
+        ms("AGENT_MUX_ACTIONS_APPEAR_MS", 90_000),
+        wait,
+        ms("AGENT_MUX_ACTIONS_POLL_MS", 10_000),
+        |line| println!("  {line}"),
+    )
+    .map_err(|x| anyhow::anyhow!(x))?;
+    let _ = refresh_touched(&e.conn, &e.tools, &e.cfg, &[n]);
+    let urls = |runs: &[actions::Run]| {
+        runs.iter()
+            .map(|r| r.url.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match verdict {
+        Verdict::Passed(_) => {
+            println!(
+                "  done by the Action: the document, its pull request and the comments on #{n} are the Action's"
+            );
+            Ok(())
+        }
+        Verdict::Running(runs) => {
+            println!(
+                "  still running after {} s: follow it at {}",
+                wait.as_secs(),
+                urls(&runs)
+            );
+            Ok(())
+        }
+        Verdict::Failed(runs) => {
+            println!("  ! the Action failed: {}", urls(&runs));
+            println!("    a failed run may leave `{label}` on #{n}: remove it before trying again");
+            std::process::exit(1);
+        }
+        Verdict::NoRun => {
+            println!(
+                "  ! no workflow run started: the repository's workflows may not be installed (.github/workflows), or Actions are off"
+            );
+            println!(
+                "    `{label}` is still on #{n}: remove it and run the step with `--engine own`"
+            );
+            std::process::exit(1);
+        }
+        Verdict::NoAnswer(runs) => {
+            println!(
+                "  ! {} workflow run(s) started and every one was skipped: none answers `{label}`",
+                runs.len()
+            );
+            println!(
+                "    `{label}` is still on #{n}: remove it and run the step with `--engine own`"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `project decide <n>`: a person's decisions on the findings of the
+/// last critique (spec §42.6). With nothing asked it lists the findings;
+/// it writes one comment, and only with `--yes`.
+fn cmd_decide(a: &Args) -> anyhow::Result<()> {
+    use super::critique::Kind;
+    use super::decide::Ask;
+    use super::edit::Edit;
+    let n = number(a)?;
+    let list = |flag: &str| a.value(flag).map(Edit::list).unwrap_or_default();
+    let ask = Ask {
+        kind: match a.value("--kind") {
+            None => None,
+            Some(raw) => Some(Kind::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!("\"{raw}\" is not a critique; one of: spec, plan, stories, bug, qa")
+            })?),
+        },
+        accept: list("--accept"),
+        correct: list("--correct"),
+        clear: list("--clear"),
+        note: a.value("--note").map(str::to_string),
+        guidance: a.value("--guidance").map(Edit::value),
+    };
+    let write = a.flag("--yes") && !a.flag("--dry-run");
+    write_cmd(a, |ops, _| {
+        let plan = ops.decide_plan(n, &ask)?;
+        let mut report = ops::Report {
+            lines: plan.lines.clone(),
+            touched: Vec::new(),
+        };
+        if ask.is_empty() {
+            report.say(
+                "Decide with --accept <finding> (a known risk), --correct <finding> (the document is right), --clear <finding>, --note \"why\" and --guidance \"for the next critique\"",
+            );
+            return Ok(report);
+        }
+        if !plan.changed() {
+            report.say("The decisions are already so: nothing to write.");
+            return Ok(report);
+        }
+        if !write {
+            report.say("Nothing was written. Run it again with --yes to record it on the issue.");
+            return Ok(report);
+        }
+        let done = ops.decide_write(&plan)?;
         report.lines.extend(done.lines);
         report.touched = done.touched;
         Ok(report)
@@ -786,6 +1032,10 @@ fn cmd_dispatch(a: &Args) -> anyhow::Result<()> {
     {
         // handed to a named developer: the request is a comment on the
         // issue, which their agent-mux reads; nothing runs here
+        if a.value("--queue").is_some() {
+            fleet::remove(&e.conn, &s.hub, n).map_err(|x| anyhow::anyhow!(x))?;
+            anyhow::bail!("--to hands the item to a person and --queue to a track: give one");
+        }
         if to.is_empty() || !to.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             fleet::remove(&e.conn, &s.hub, n).map_err(|x| anyhow::anyhow!(x))?;
             anyhow::bail!("\"{to}\" is not a login");
@@ -814,14 +1064,41 @@ fn cmd_dispatch(a: &Args) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    // an extra track of `devAgent.queues`: its own runner takes the card
+    let queue = a.value("--queue").map_or(fleet::DEFAULT_QUEUE, str::trim);
+    let extra = queue != fleet::DEFAULT_QUEUE && !queue.is_empty();
+    let mut d = d;
+    if extra {
+        if let Err(why) = fleet::queue_label(&fleet::queues(&e.cfg.raw), queue) {
+            fleet::remove(&e.conn, &s.hub, n).map_err(|x| anyhow::anyhow!(x))?;
+            anyhow::bail!(why);
+        }
+        d.target = fleet::track_target(queue);
+        fleet::save(&e.conn, &d).map_err(|x| anyhow::anyhow!(x))?;
+    }
     println!(
         "#{n}: dispatched to the fleet ({})",
         d.line(super::now_ns())
     );
-    if crate::factory::intake::holder(&fleet_runtime(), &fleet_name(&s.hub)).is_none() {
+    let runner = if extra {
+        format!("{}-{queue}", fleet_name(&s.hub))
+    } else {
+        fleet_name(&s.hub)
+    };
+    if crate::factory::intake::holder(&fleet_runtime(), &runner).is_none() {
         println!(
-            "  no runner is going for {}: start one with `agent-mux project fleet run`",
-            s.hub
+            "  no runner is going for {}{}: start one with `agent-mux project fleet run{}`",
+            s.hub,
+            if extra {
+                format!(" on the track {queue}")
+            } else {
+                String::new()
+            },
+            if extra {
+                format!(" --queue {queue}")
+            } else {
+                String::new()
+            }
         );
     }
     Ok(())
@@ -939,6 +1216,21 @@ fn cmd_fleet(a: &Args) -> anyhow::Result<()> {
                     None => "not going: `agent-mux project fleet run` starts it".to_string(),
                 }
             );
+            // one runner per extra track the file declares
+            for q in fleet::queues(&e.cfg.raw) {
+                println!(
+                    "  runner of the track {q} (`spec-wave:{q}`): {}",
+                    match crate::factory::intake::holder(
+                        &fleet_runtime(),
+                        &format!("{}-{q}", fleet_name(&hub))
+                    ) {
+                        Some(pid) => format!("going (pid {pid})"),
+                        None => format!(
+                            "not going: `agent-mux project fleet run --queue {q}` starts it"
+                        ),
+                    }
+                );
+            }
             for line in fleet::status_lines(&ds, s.as_ref(), max_runs, now) {
                 println!("  {line}");
             }
@@ -1102,6 +1394,8 @@ struct FleetRun {
     lease: super::lease::Lease,
     renewed: std::time::Instant,
     log: PathBuf,
+    /// What was delivered when the round started (`fleet::progress`).
+    delivered: usize,
 }
 
 /// The last pull request a run's output says it opened.
@@ -1137,6 +1431,39 @@ fn fleet_run(a: &Args, settings: &crate::config::FleetSettings, poll: u64) -> an
     let hub = e.cfg.hub_repo().slug();
     let root = e.cfg.root().to_path_buf();
     let runtime = fleet_runtime();
+    // the track: the default one, or an extra one of `devAgent.queues`,
+    // which has its own label, its own cards and its own runner
+    let queue = a
+        .value("--queue")
+        .map_or(fleet::DEFAULT_QUEUE, str::trim)
+        .to_string();
+    let extra = queue != fleet::DEFAULT_QUEUE && !queue.is_empty();
+    let mut settings = settings.clone();
+    if extra {
+        settings.queue_label = fleet::queue_label(&fleet::queues(&e.cfg.raw), &queue)
+            .map_err(|x| anyhow::anyhow!(x))?;
+        // a track is its label: it is read whatever the setting says, and
+        // requests addressed to a login belong to the default track
+        settings.label = true;
+        settings.request = false;
+    }
+    let settings = &settings;
+    let track = fleet::track_target(&queue);
+    let runner = if extra {
+        format!("{}-{queue}", fleet_name(&hub))
+    } else {
+        fleet_name(&hub)
+    };
+    let max_rounds = match a.value("--max-rounds") {
+        Some(v) => v
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| anyhow::anyhow!("--max-rounds takes a number above zero"))?,
+        None => settings.max_rounds,
+    };
+    // rounds each card took in this runner's life
+    let mut rounds: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     // a dispatch given with the command is queued first, runner or not
     if let Some(raw) = a.value("--dispatch") {
         let n: u64 = raw
@@ -1144,15 +1471,26 @@ fn fleet_run(a: &Args, settings: &crate::config::FleetSettings, poll: u64) -> an
             .parse()
             .map_err(|_| anyhow::anyhow!("\"{raw}\" is not an issue number"))?;
         let s = snap(&e)?;
-        let d = fleet::dispatch(&e.conn, &s, n, a.value("--harness"), super::now_ns())
+        let mut d = fleet::dispatch(&e.conn, &s, n, a.value("--harness"), super::now_ns())
             .map_err(|x| anyhow::anyhow!(x))?;
+        if extra {
+            d.target = track.clone();
+            fleet::save(&e.conn, &d).map_err(|x| anyhow::anyhow!(x))?;
+        }
         println!(
             "#{n}: dispatched to the fleet ({})",
             d.line(super::now_ns())
         );
     }
-    let Some(_held) = intake::hold(&runtime, &fleet_name(&hub)) else {
-        println!("a runner is already going for {hub}: it picks up what is queued");
+    let Some(_held) = intake::hold(&runtime, &runner) else {
+        println!(
+            "a runner is already going for {hub}{}: it picks up what is queued",
+            if extra {
+                format!(" on the track {queue}")
+            } else {
+                String::new()
+            }
+        );
         return Ok(());
     };
     let leases = lease_repo(&e.cfg).map_err(|x| anyhow::anyhow!(x))?;
@@ -1165,12 +1503,19 @@ fn fleet_run(a: &Args, settings: &crate::config::FleetSettings, poll: u64) -> an
     };
     let logs = runtime.join("project-fleet");
     std::fs::create_dir_all(&logs)?;
-    println!("fleet of {hub}: up to {max_runs} run(s) at once, as {owner}");
+    println!(
+        "fleet of {hub}{}: up to {max_runs} run(s) at once, as {owner}",
+        if extra {
+            format!(", track {queue}")
+        } else {
+            String::new()
+        }
+    );
     if settings.label {
         println!("  taking issues labelled `{}`", settings.queue_label);
     }
     let me = login.trim().to_string();
-    let cursor = logs.join(format!("{}.requests", fleet_name(&hub)));
+    let cursor = logs.join(format!("{runner}.requests"));
     // issues whose label was added by someone who may not hand out work
     let mut refused: Vec<u64> = Vec::new();
     let mut looked: Option<std::time::Instant> = None;
@@ -1209,14 +1554,52 @@ fn fleet_run(a: &Args, settings: &crate::config::FleetSettings, poll: u64) -> an
                         // GitHub links it to no issue: the run says it
                         .or_else(|| opened_pr(&r.log));
                     if let Ok(Some(mut d)) = fleet::get(&e.conn, &hub, r.item) {
-                        fleet::settle(
-                            &mut d,
-                            status.success(),
-                            pr,
-                            &last_word(&r.log),
-                            max_failures,
-                            now,
-                        );
+                        // a round: a run that failed with something
+                        // delivered goes again without a failure counted,
+                        // up to the ceiling. What is under the item is
+                        // read too, since a Feature delivers by its Stories
+                        let round = {
+                            let n = rounds.entry(r.item).or_insert(0);
+                            *n += 1;
+                            *n
+                        };
+                        let delivered = if status.success() {
+                            r.delivered
+                        } else {
+                            let under: Vec<u64> = fresh
+                                .as_ref()
+                                .map(|s| s.children_of(r.item).iter().map(|c| c.number).collect())
+                                .unwrap_or_default();
+                            refresh_touched(&e.conn, &e.tools, &e.cfg, &under)
+                                .ok()
+                                .flatten()
+                                .or(fresh)
+                                .map_or(r.delivered, |s| fleet::progress(&s, r.item))
+                        };
+                        if !status.success() && delivered > r.delivered && round < max_rounds {
+                            fleet::requeue(&mut d, round, now);
+                        } else if !status.success() && delivered > r.delivered {
+                            fleet::block(
+                                &mut d,
+                                &format!(
+                                    "{max_rounds} rounds ran and work is still pending; the last: {}",
+                                    last_word(&r.log)
+                                ),
+                                now,
+                            );
+                        } else {
+                            fleet::settle(
+                                &mut d,
+                                status.success(),
+                                pr,
+                                &last_word(&r.log),
+                                max_failures,
+                                now,
+                            );
+                        }
+                        if d.state != fleet::State::Queued {
+                            rounds.remove(&r.item);
+                        }
                         let _ = fleet::save(&e.conn, &d);
                         println!("#{}: {}", r.item, d.line(now));
                     }
@@ -1325,7 +1708,11 @@ fn fleet_run(a: &Args, settings: &crate::config::FleetSettings, poll: u64) -> an
                         );
                         continue;
                     }
-                    if fleet::dispatch(&e.conn, &s, n, None, super::now_ns()).is_ok() {
+                    if let Ok(mut d) = fleet::dispatch(&e.conn, &s, n, None, super::now_ns()) {
+                        if extra {
+                            d.target = track.clone();
+                            let _ = fleet::save(&e.conn, &d);
+                        }
                         println!(
                             "#{n}: dispatched by the label `{}` ({} added it)",
                             settings.queue_label,
@@ -1338,8 +1725,13 @@ fn fleet_run(a: &Args, settings: &crate::config::FleetSettings, poll: u64) -> an
                 take_requests(&e, &s, &hub, &root, &me, &cursor);
             }
         }
-        // 4. what the dispatcher says
-        let ds = fleet::list(&e.conn, &hub).map_err(|x| anyhow::anyhow!(x))?;
+        // 4. what the dispatcher says, of this runner's track: another
+        // track's cards are its own runner's
+        let mut ds = fleet::list(&e.conn, &hub).map_err(|x| anyhow::anyhow!(x))?;
+        ds.retain(|d| match d.track() {
+            Some(q) => fleet::track_target(q) == track,
+            None => !extra,
+        });
         let mine: Vec<u64> = runs.iter().map(|r| r.item).collect();
         let cards = fleet::cards(&ds, &s, |_| false)
             .into_iter()
@@ -1406,7 +1798,7 @@ fn fleet_run(a: &Args, settings: &crate::config::FleetSettings, poll: u64) -> an
                             continue;
                         }
                     };
-                    let log = logs.join(format!("{}-{n}-{now}.log", fleet_name(&hub)));
+                    let log = logs.join(format!("{runner}-{n}-{now}.log"));
                     let out = std::fs::File::create(&log)?;
                     let err = out.try_clone()?;
                     let mut cmd = std::process::Command::new(&exe);
@@ -1450,6 +1842,7 @@ fn fleet_run(a: &Args, settings: &crate::config::FleetSettings, poll: u64) -> an
                                 lease: held,
                                 renewed: std::time::Instant::now(),
                                 log,
+                                delivered: fleet::progress(&s, n),
                             });
                             started = true;
                         }
@@ -1743,11 +2136,17 @@ async fn cmd_qa_trail(a: &Args) -> anyhow::Result<()> {
 
     if action == "plan" {
         use super::DocState;
+        // in local mode no Action answers `spec-wave:qa`: the step does,
+        // and takes the label off
+        let local = e.cfg.execution == super::config::ExecutionMode::Local;
         let classify = |i: &Item| {
-            trail::classify_for_plan(
-                &i.labels,
-                i.doc_state("spec") == DocState::Base && i.doc_state("plan") == DocState::Base,
-            )
+            let ready =
+                i.doc_state("spec") == DocState::Base && i.doc_state("plan") == DocState::Base;
+            match trail::classify_for_plan(&i.labels, ready) {
+                trail::PlanState::InFlight if local && ready => trail::PlanState::Generate,
+                trail::PlanState::InFlight if local => trail::PlanState::NoSpecPlan,
+                other => other,
+            }
         };
         let mut states: Vec<(u64, String, trail::PlanState, Option<String>)> = ordered
             .iter()
@@ -2099,15 +2498,113 @@ async fn cmd_qa_trail(a: &Args) -> anyhow::Result<()> {
         }
     };
 
-    // preflight: what would abort every target alike
-    let mut checks = vec![trail::Check {
-        name: format!("harness {}", harness.as_str()),
-        ok: crate::session::command_available(harness.command()),
-        detail: String::new(),
-    }];
-    if !checks[0].ok {
-        checks[0].detail = format!("`{}` is not on PATH", harness.command());
+    // `--container`: each target in a container of its own, as
+    // spec-wave's qa-lead runs it (spec §42.14). The image is the file's
+    // `qa.lead.container.image`, or `--image`
+    struct InContainer {
+        image: String,
+        env: Vec<(String, String)>,
+        missing: Vec<String>,
+        setup: Option<String>,
+        origin: Option<String>,
+        command: String,
     }
+    let container: Option<InContainer> = if a.flag("--container") || a.value("--image").is_some() {
+        use super::container;
+        let spec = container::spec(&e.cfg.raw);
+        let Some(image) = a
+            .value("--image")
+            .map(|i| i.trim().to_string())
+            .filter(|i| !i.is_empty())
+            .or(spec.image.clone())
+        else {
+            anyhow::bail!(
+                "--container needs an image: `qa.lead.container.image` in .spec-wave.json, or --image <image>. It is the image that holds an isolated environment per Feature, with what the command inside needs (`{}`: agent-mux, a harness and gh)",
+                container::DEFAULT_COMMAND
+            );
+        };
+        // gh's own token, for the `gh` inside
+        let token = std::process::Command::new(&e.tools.gh)
+            .args(["auth", "token"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let (env, mut missing) = container::environment(&spec, &token, |k| std::env::var(k).ok());
+        if token.is_empty() {
+            missing.insert(0, "GH_TOKEN (`gh auth token` answered none)".to_string());
+        }
+        let mut command = a
+            .value("--container-command")
+            .map_or(container::DEFAULT_COMMAND.to_string(), |c| {
+                c.trim().to_string()
+            });
+        if let Some(h) = a.value("--harness") {
+            command = format!("{command} --harness {h}");
+        }
+        Some(InContainer {
+            image,
+            env,
+            missing,
+            setup: spec.setup,
+            origin: super::build::git(&hub_root, &["remote", "get-url", "origin"]).ok(),
+            command,
+        })
+    } else {
+        None
+    };
+
+    // preflight: what would abort every target alike
+    let mut checks = match &container {
+        None => {
+            let ok = crate::session::command_available(harness.command());
+            vec![trail::Check {
+                name: format!("harness {}", harness.as_str()),
+                ok,
+                detail: if ok {
+                    String::new()
+                } else {
+                    format!("`{}` is not on PATH", harness.command())
+                },
+            }]
+        }
+        // the harness is the image's: what is checked is the container's
+        Some(c) => {
+            use super::container;
+            container::sweep_networks();
+            let daemon = container::available();
+            let mut list = vec![trail::Check {
+                name: "backend docker acessível".into(),
+                ok: daemon.is_ok(),
+                detail: match &daemon {
+                    Ok(v) => format!("docker {v}"),
+                    Err(x) => x.clone(),
+                },
+            }];
+            if daemon.is_ok() {
+                let image = container::image_available(&c.image);
+                list.push(trail::Check {
+                    name: format!("imagem {}", c.image),
+                    ok: image.is_ok(),
+                    detail: match &image {
+                        Ok(how) => how.to_string(),
+                        Err(x) => x.clone(),
+                    },
+                });
+            }
+            list.push(trail::Check {
+                name: "credenciais do container".into(),
+                ok: c.missing.is_empty(),
+                detail: if c.missing.is_empty() {
+                    format!("{} variable(s)", c.env.len())
+                } else {
+                    format!("with no value here: {}", c.missing.join(", "))
+                },
+            });
+            list
+        }
+    };
     let free_mb = std::process::Command::new("df")
         .arg("-Pk")
         .arg(scratch.parent().unwrap_or(&root))
@@ -2177,34 +2674,64 @@ async fn cmd_qa_trail(a: &Args) -> anyhow::Result<()> {
                     let started = std::time::Instant::now();
                     let log = logs.join(format!("{}-c{cycle}-{}.log", fleet_name(&s.hub), t.issue));
                     let mut timed_out = false;
-                    let spawned = std::fs::File::create(&log).and_then(|out| {
-                        let err = out.try_clone()?;
-                        let mut cmd = std::process::Command::new(&exe);
-                        cmd.args(["project", "qa", &t.issue.to_string(), "--dir"])
-                            .arg(&root)
-                            .args(["--harness", harness.as_str()])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(out)
-                            .stderr(err);
-                        if let Some(only) = &t.only {
-                            cmd.args([
-                                "--only",
-                                &only
-                                    .iter()
-                                    .map(u32::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(","),
-                            ]);
+                    if let Some(c) = &container {
+                        use super::container;
+                        let script = container::script(
+                            t.issue,
+                            t.only.as_deref(),
+                            c.setup.as_deref(),
+                            c.origin.as_deref(),
+                            &c.command,
+                        );
+                        match container::run(
+                            &format!("{}-c{cycle}", t.issue),
+                            &hub_root,
+                            &c.env,
+                            &c.image,
+                            &script,
+                            timeout,
+                            &log,
+                        ) {
+                            Ok(end) => timed_out = end.timed_out,
+                            Err(x) => {
+                                println!("  ! qa {} did not start in a container: {x}", t.issue)
+                            }
                         }
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::process::CommandExt;
-                            cmd.process_group(0);
-                        }
-                        cmd.spawn()
-                    });
+                    }
+                    // else on this machine, in the worktree `project qa` makes
+                    let spawned = if container.is_some() {
+                        None
+                    } else {
+                        Some(std::fs::File::create(&log).and_then(|out| {
+                            let err = out.try_clone()?;
+                            let mut cmd = std::process::Command::new(&exe);
+                            cmd.args(["project", "qa", &t.issue.to_string(), "--dir"])
+                                .arg(&root)
+                                .args(["--harness", harness.as_str()])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(out)
+                                .stderr(err);
+                            if let Some(only) = &t.only {
+                                cmd.args([
+                                    "--only",
+                                    &only
+                                        .iter()
+                                        .map(u32::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(","),
+                                ]);
+                            }
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::process::CommandExt;
+                                cmd.process_group(0);
+                            }
+                            cmd.spawn()
+                        }))
+                    };
                     match spawned {
-                        Ok(mut child) => loop {
+                        None => {}
+                        Some(Ok(mut child)) => loop {
                             match child.try_wait() {
                                 Ok(Some(_)) | Err(_) => break,
                                 Ok(None) if started.elapsed() > timeout => {
@@ -2217,7 +2744,7 @@ async fn cmd_qa_trail(a: &Args) -> anyhow::Result<()> {
                                 }
                             }
                         },
-                        Err(x) => println!("  ! qa {} did not start: {x}", t.issue),
+                        Some(Err(x)) => println!("  ! qa {} did not start: {x}", t.issue),
                     }
                     let after = comments_of(t.issue);
                     let fresh = (after.run > before).then_some(after);
@@ -2713,6 +3240,13 @@ async fn cmd_run(a: &Args) -> anyhow::Result<()> {
         .clone();
     let fix_pr = matches!(a.value("--step"), Some("fix-pr" | "fix_pr" | "fixpr"));
     let qa_plan = matches!(a.value("--step"), Some("qa-plan" | "qa_plan" | "qaplan"));
+    // `spec-wave:qa` asks for the QA plan. With the Actions armed it is
+    // theirs to answer; in local mode nothing else can, so the label is
+    // the request and this run answers it (spec §42.7)
+    let asked_by_label = item.has_label(LABEL_QA)
+        && e.cfg.execution == super::config::ExecutionMode::Local
+        && (qa_plan || a.value("--step").is_none());
+    let qa_plan = qa_plan || asked_by_label;
     let forced = match a.value("--step") {
         Some(_) if fix_pr || qa_plan => None,
         Some(step) => {
@@ -2755,6 +3289,32 @@ async fn cmd_run(a: &Args) -> anyhow::Result<()> {
         };
     let mut planned = if fix_pr {
         ctx.fix_plan(&item, &detail, &s)
+    } else if asked_by_label {
+        println!(
+            "  `{LABEL_QA}` is on the issue and the execution mode is local: this run answers it with the qa-plan step"
+        );
+        let checked = ctx.qa_plan_checked(&item, &detail, &s);
+        if a.flag("--dry-run") {
+            // nothing is written: the label stays, and a refusal is only said
+            checked.map_err(|r| r.message)
+        } else {
+            // the label is consumed whatever the answer, as spec-wave's
+            // step consumes it; a refusal is said on the issue too
+            if let Err(x) = super::write::remove_label(&e.tools, &e.cfg, n, LABEL_QA) {
+                println!("  ! `{LABEL_QA}` was not removed: {x}");
+            }
+            match checked {
+                Ok(p) => Ok(p),
+                Err(r) => {
+                    match super::write::comment(&e.tools, &e.cfg, n, &r.qa_plan_comment()) {
+                        Ok(()) => println!("  the reason was left as a comment on #{n}"),
+                        Err(x) => println!("  ! the reason was not written on #{n}: {x}"),
+                    }
+                    let _ = refresh_touched(&e.conn, &e.tools, &e.cfg, &[n]);
+                    Err(r.message)
+                }
+            }
+        }
     } else if qa_plan {
         ctx.qa_plan_step(&item, &detail, &s)
     } else if develop {
@@ -2763,6 +3323,24 @@ async fn cmd_run(a: &Args) -> anyhow::Result<()> {
         ctx.plan(&item, &detail, forced)
     }
     .map_err(|x| anyhow::anyhow!(x))?;
+    // `[project] engine = "actions"`: a document step is the repository's
+    // own Action, started by its trigger label (spec §42.12)
+    let engine = match a.value("--engine") {
+        Some(raw) => super::actions::Engine::parse(raw).map_err(|x| anyhow::anyhow!(x))?,
+        None => crate::config::load()
+            .ok()
+            .and_then(|c| c.project)
+            .and_then(|p| p.engine)
+            .map(|raw| super::actions::Engine::parse(&raw))
+            .transpose()
+            .map_err(|x| anyhow::anyhow!("[project] {x}"))?
+            .unwrap_or_default(),
+    };
+    if engine == super::actions::Engine::Actions
+        && let Some((label, what)) = super::actions::trigger_of(&planned)
+    {
+        return run_by_action(a, &e, n, label, &what);
+    }
     let mut failed: Option<String> = None;
     let mut touched: Vec<u64> = Vec::new();
     let mut published: Option<(&'static str, String)> = None;
@@ -3573,6 +4151,62 @@ fn cmd_preflight(a: &Args) -> anyhow::Result<()> {
     if read.blocked() {
         std::process::exit(1);
     }
+    if a.flag("--generate") {
+        return generate_specs(a, &e, &read.inventory.gerar);
+    }
+    Ok(())
+}
+
+/// `project preflight --milestone M --generate`: after a preflight with no
+/// block, the next step of each Feature whose spec is to generate, one
+/// `agent-mux project run <n>` at a time as a process of its own. A step
+/// that fails does not stop the ones after it.
+fn generate_specs(a: &Args, e: &Env, gerar: &[super::audit::InvFeature]) -> anyhow::Result<()> {
+    if gerar.is_empty() {
+        return Ok(());
+    }
+    // `AGENT_MUX_PROJECT_EXE` names a stand-in for this binary, for tests
+    let exe = match std::env::var_os("AGENT_MUX_PROJECT_EXE") {
+        Some(p) => PathBuf::from(p),
+        None => std::env::current_exe()?,
+    };
+    let root = e.cfg.root().to_path_buf();
+    let mut failed: Vec<String> = Vec::new();
+    for f in gerar {
+        if a.flag("--dry-run") {
+            println!("dry-run: would run `agent-mux project run {}`", f.number);
+            continue;
+        }
+        println!("\nFeature #{}: writing its spec", f.number);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["project", "run", &f.number.to_string(), "--dir"])
+            .arg(&root)
+            .stdin(std::process::Stdio::null());
+        for flag in ["--harness", "--critic"] {
+            if let Some(v) = a.value(flag) {
+                cmd.args([flag, v]);
+            }
+        }
+        match cmd.status() {
+            Ok(st) if st.success() => {}
+            Ok(st) => failed.push(format!("#{}: the step ended with {st}", f.number)),
+            Err(x) => failed.push(format!("#{}: the step did not start: {x}", f.number)),
+        }
+    }
+    if a.flag("--dry-run") {
+        return Ok(());
+    }
+    println!(
+        "\n{}/{} spec step(s) ended well. Each spec is in a pull request: review and merge it.",
+        gerar.len() - failed.len(),
+        gerar.len()
+    );
+    for line in &failed {
+        println!("  ! {line}");
+    }
+    if !failed.is_empty() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -3711,7 +4345,12 @@ pub fn audit_read(
         }
     }
 
-    let result = audit::audit_milestone(&features, &catalog, &missing, &repos);
+    let mut result = audit::audit_milestone(&features, &catalog, &missing, &repos);
+    // the modelling decisions of the hub's tech_context that nobody
+    // creates: a file that is not there has none
+    if let Ok(text) = std::fs::read_to_string(hub_root.join(audit::TECH_CONTEXT_PATH)) {
+        result.sem_dono = audit::unowned_decisions(&text);
+    }
     let verdict = audit::audit_verdict(&result);
     Ok(AuditRead {
         features,
@@ -3865,6 +4504,18 @@ async fn cmd_audit(a: &Args) -> anyhow::Result<()> {
             let findings = audit::set_findings(&answer, &known)
                 .map_err(|x| anyhow::anyhow!("the set critique's answer was refused: {x}"))?;
             audit::add_set_findings(&mut verdict, &findings);
+            // the Audit tab of the Milestones screen shows the last one
+            let kept = audit::KeptCritique {
+                at_ns: super::now_ns(),
+                model: said.clone(),
+                specs: with_spec.len(),
+                findings: findings.len(),
+                markdown: audit::render_set_markdown(&findings, &said),
+            };
+            let scratch = steps::scratch_dir(&crate::tracing::analysis::default_snapshot_dir());
+            if let Err(x) = audit::keep_critique(&scratch, &s.hub, milestone.number, &kept) {
+                eprintln!("  ! the set critique was not kept for the screen: {x}");
+            }
             critique = Some(json!({
                 "model": said,
                 "findings": findings,
@@ -4011,6 +4662,25 @@ fn cmd_init(a: &Args) -> anyhow::Result<()> {
     for l in init::plan_lines(&req, &plan) {
         println!("{l}");
     }
+    // spec-wave's own files, written in the checkout and only when absent:
+    // the scaffold of tech_context.yml in a hub, and with --workflows the
+    // workflows and the issue templates
+    let want = super::files::Want {
+        workflows: a.flag("--workflows"),
+        tech_context: !a.flag("--no-tech-context"),
+    };
+    let files = super::files::plan(&req.dir, req.role, want);
+    if !files.is_empty() {
+        println!("files, in this checkout (you commit them):");
+        for l in super::files::plan_lines(&files) {
+            println!("{l}");
+        }
+    }
+    if !a.flag("--workflows") {
+        println!(
+            "  no workflow is written: agent-mux runs the steps itself. --workflows writes spec-wave's Actions too"
+        );
+    }
     if !a.flag("--yes") || a.flag("--dry-run") {
         println!("Nothing was written. Run it again with --yes to do it.");
         return Ok(());
@@ -4028,9 +4698,161 @@ fn cmd_init(a: &Args) -> anyhow::Result<()> {
     for w in done.warnings.iter().skip(plan.warnings.len()) {
         println!("  warning   {w}");
     }
+    let written = super::files::write(&req.dir, &files).map_err(|e| anyhow::anyhow!(e))?;
+    for path in &written {
+        println!("  wrote     {path}");
+    }
     println!("Done. Next:");
     for l in init::next_lines(&req, &done) {
         println!("{l}");
+    }
+    if !written.is_empty() {
+        println!(
+            "  commit the {} file(s) written under .github/",
+            written.len()
+        );
+    }
+    Ok(())
+}
+
+/// `project files [--workflows] [--yes]`: spec-wave's own files in a
+/// repository that already has `.spec-wave.json`. Without `--yes` it says
+/// what each file would be; it writes only the ones that are absent.
+fn cmd_files(a: &Args) -> anyhow::Result<()> {
+    use super::files;
+    let dir = match a.value("--dir") {
+        Some(d) => PathBuf::from(d),
+        None => std::env::current_dir()?,
+    };
+    // this folder's own file: a code repository gets its dispatchers,
+    // not its hub's workflows
+    let cfg = super::config::load(&dir).map_err(|x| anyhow::anyhow!(x))?;
+    let root = cfg.root().to_path_buf();
+    let want = files::Want {
+        workflows: a.flag("--workflows"),
+        tech_context: !a.flag("--no-tech-context"),
+    };
+    let plan = files::plan(&root, cfg.role, want);
+    println!(
+        "spec-wave's files for {} ({}), in {}",
+        cfg.this.slug(),
+        if cfg.role == super::config::Role::Code {
+            "code"
+        } else {
+            "hub"
+        },
+        root.display()
+    );
+    if plan.is_empty() {
+        println!(
+            "  nothing to write: a code repository has no tech_context.yml. --workflows writes its two dispatchers"
+        );
+        return Ok(());
+    }
+    for l in files::plan_lines(&plan) {
+        println!("{l}");
+    }
+    if !a.flag("--workflows") {
+        println!("  the workflows and the issue templates are written with --workflows");
+    }
+    let to_write = plan
+        .iter()
+        .filter(|f| f.state == files::State::Write)
+        .count();
+    if to_write == 0 {
+        println!("Nothing to write: every file is there.");
+        return Ok(());
+    }
+    if !a.flag("--yes") || a.flag("--dry-run") {
+        println!("Nothing was written. Run it again with --yes to write {to_write} file(s).");
+        return Ok(());
+    }
+    let written = files::write(&root, &plan).map_err(|e| anyhow::anyhow!(e))?;
+    for path in &written {
+        println!("  wrote     {path}");
+    }
+    println!(
+        "Wrote {} file(s) in the checkout. Commit them; nothing was pushed.",
+        written.len()
+    );
+    Ok(())
+}
+
+/// The command line of spec-wave's own CLI: `$AGENT_MUX_SPEC_WAVE` (a
+/// command and its first arguments, for a checkout or a test), else
+/// `spec-wave` on `PATH`, else `npx --yes @spec-wave/cli@<version>`, the
+/// version being the one that wrote the file.
+fn spec_wave_command(version: &str) -> Result<Vec<String>, String> {
+    if let Ok(raw) = std::env::var("AGENT_MUX_SPEC_WAVE") {
+        let words: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+        if !words.is_empty() {
+            return Ok(words);
+        }
+    }
+    if crate::session::command_available("spec-wave") {
+        return Ok(vec!["spec-wave".to_string()]);
+    }
+    if crate::session::command_available("npx") {
+        let package = if version.trim().is_empty() {
+            "@spec-wave/cli".to_string()
+        } else {
+            format!("@spec-wave/cli@{}", version.trim())
+        };
+        return Ok(vec!["npx".to_string(), "--yes".to_string(), package]);
+    }
+    Err(
+        "spec-wave's CLI was not found: install it (`npm install -g @spec-wave/cli`), or have `npx` on PATH"
+            .to_string(),
+    )
+}
+
+/// `project update|refresh|mode|uninstall|repo …` and `project spec-wave
+/// …`: spec-wave's own commands, run by its own CLI (spec §42.13).
+///
+/// They change what agent-mux never changes: a `.spec-wave.json` that
+/// exists (spec-wave serializes it byte for byte), the installed
+/// workflows, the board's options, the repository variable. So agent-mux
+/// does not port them: it finds the CLI, says the command, and runs it in
+/// the folder of the file with the terminal handed over.
+fn cmd_spec_wave(command: Option<&str>, raw: &[String]) -> anyhow::Result<()> {
+    // `--dir` is agent-mux's: it chooses the folder and is not passed on
+    let mut dir: Option<PathBuf> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut it = raw.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--dir" {
+            dir = it.next().map(PathBuf::from);
+        } else if let Some(d) = arg.strip_prefix("--dir=") {
+            dir = Some(PathBuf::from(d));
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    let dir = match dir {
+        Some(d) => d,
+        None => std::env::current_dir()?,
+    };
+    // the folder of the file, and the version that wrote it; `uninstall
+    // --repo` and a first `repo` may run where there is none
+    let (root, version) = match super::config::load(&dir) {
+        Ok(cfg) => (cfg.root().to_path_buf(), cfg.version.clone()),
+        Err(_) => (dir.clone(), String::new()),
+    };
+    let mut argv = spec_wave_command(&version).map_err(|x| anyhow::anyhow!(x))?;
+    argv.extend(command.map(str::to_string));
+    argv.extend(rest);
+    if command.is_none() && argv.len() < 2 {
+        anyhow::bail!("usage: agent-mux project spec-wave <a spec-wave command and its arguments>");
+    }
+    println!("spec-wave's own command, in {}:", root.display());
+    println!("  {}", argv.join(" "));
+    let status = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(&root)
+        .status()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", argv[0]))?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
 }

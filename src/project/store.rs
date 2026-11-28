@@ -44,6 +44,23 @@ pub fn save(conn: &Connection, snap: &Snapshot) -> Result<(), String> {
                 .map_err(err)?;
         }
     }
+    // where each item was seen: the first read that saw it at a stage
+    // keeps its time, every later one moves the last
+    {
+        let mut seen = tx
+            .prepare(
+                "INSERT INTO project_stage_seen (hub, item, stage, first_ns, last_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(hub, item, stage) DO UPDATE SET last_ns = excluded.last_ns",
+            )
+            .map_err(err)?;
+        for it in &snap.items {
+            if let Some(stage) = it.stage.as_deref().filter(|s| !s.is_empty()) {
+                seen.execute(params![snap.hub, it.number as i64, stage, snap.synced_ns])
+                    .map_err(err)?;
+            }
+        }
+    }
     let mut rest = snap.clone();
     rest.items.clear();
     tx.execute(
@@ -111,6 +128,21 @@ pub fn hubs(conn: &Connection) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// When each item was first seen at `stage` by a read of this machine:
+/// `(item, first_ns)`. Empty for a store from before the table.
+pub fn first_seen(conn: &Connection, hub: &str, stage: &str) -> Vec<(u64, i64)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT item, first_ns FROM project_stage_seen WHERE hub = ?1 AND stage = ?2 ORDER BY item",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map(params![hub, stage], |r| {
+        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)?))
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +182,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stage.as_deref(), Some("✅ Ready"));
+    }
+
+    #[test]
+    fn the_first_read_that_saw_an_item_at_a_stage_keeps_its_time() {
+        use crate::project::contract::{STAGE_DEVELOPMENT, STAGE_READY};
+        let (_dir, conn) = conn();
+        let mut snap = snapshot::build(&fixture::raw(), &fixture::cfg(), 100);
+        let ready: Vec<u64> = snap
+            .items
+            .iter()
+            .filter(|i| i.stage.as_deref() == Some(STAGE_READY))
+            .map(|i| i.number)
+            .collect();
+        assert!(!ready.is_empty());
+        save(&conn, &snap).unwrap();
+        // read again later, with one of them moved on
+        snap.synced_ns = 500;
+        let moved = ready[0];
+        snap.items
+            .iter_mut()
+            .find(|i| i.number == moved)
+            .unwrap()
+            .stage = Some(STAGE_DEVELOPMENT.into());
+        save(&conn, &snap).unwrap();
+        // Ready: every one of them, at the first read
+        let seen = first_seen(&conn, "acme/hub", STAGE_READY);
+        assert_eq!(seen, ready.iter().map(|n| (*n, 100)).collect::<Vec<_>>());
+        // the one that moved was first seen in development at the second
+        assert!(first_seen(&conn, "acme/hub", STAGE_DEVELOPMENT).contains(&(moved, 500)));
+        let last: i64 = conn
+            .query_row(
+                "SELECT last_ns FROM project_stage_seen WHERE hub = 'acme/hub' AND item = ?1 AND stage = ?2",
+                params![ready[ready.len() - 1] as i64, STAGE_READY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(last, if ready.len() > 1 { 500 } else { 100 });
+        assert!(first_seen(&conn, "acme/other", STAGE_READY).is_empty());
     }
 }

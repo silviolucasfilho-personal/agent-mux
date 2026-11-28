@@ -232,3 +232,141 @@ fn a_code_repository_and_what_is_refused() {
     let cfg = config::load(&f.repo).unwrap();
     assert_eq!(cfg.hub_repo().slug(), "acme/hub");
 }
+
+#[test]
+fn spec_waves_files_are_written_only_where_absent_and_its_commands_run_its_own_cli() {
+    let f = fx("hub");
+    // without --yes the files are a plan
+    let (ok, out) = run(&f, &["--workflows"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("files, in this checkout (you commit them):"),
+        "{out}"
+    );
+    assert!(
+        out.contains("write     .github/workflows/generate-spec.yml"),
+        "{out}"
+    );
+    assert!(
+        out.contains("write     .github/config/tech_context.yml"),
+        "{out}"
+    );
+    assert!(!f.repo.join(".github").exists());
+
+    // --yes: the scaffold always, the workflows only when asked
+    let (ok, out) = run(&f, &["--yes"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("no workflow is written"), "{out}");
+    assert!(
+        out.contains("wrote     .github/config/tech_context.yml"),
+        "{out}"
+    );
+    assert!(out.contains("commit the 1 file(s)"), "{out}");
+    assert!(f.repo.join(".github/config/tech_context.yml").is_file());
+    assert!(!f.repo.join(".github/workflows").exists());
+
+    // afterwards, `project files` adds what is missing and replaces nothing
+    std::fs::write(
+        f.repo.join(".github/config/tech_context.yml"),
+        "stack: ours\n",
+    )
+    .unwrap();
+    let files = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-mux"))
+            .args(["project", "files"])
+            .args(args)
+            .env("HOME", f.root.join("home"))
+            .env("AGENT_MUX_TRACE_DB", f.root.join("traces.db"))
+            .env("AGENT_MUX_RUNTIME_DIR", f.root.join("runtime"))
+            .env("AGENT_MUX_SPEC_WAVE", f.root.join("bin/spec-wave"))
+            .current_dir(&f.repo)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let (ok, out) = files(&["--workflows"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("kept      .github/config/tech_context.yml"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Run it again with --yes to write 12 file(s)"),
+        "{out}"
+    );
+    assert!(!f.repo.join(".github/workflows").exists());
+    let (ok, out) = files(&["--workflows", "--yes"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("Wrote 12 file(s) in the checkout"), "{out}");
+    let spec = std::fs::read_to_string(f.repo.join(".github/workflows/generate-spec.yml")).unwrap();
+    assert!(spec.contains("@spec-wave/cli@1.7.6"), "{spec}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join(".github/config/tech_context.yml")).unwrap(),
+        "stack: ours\n"
+    );
+    let (ok, out) = files(&["--workflows", "--yes"]);
+    assert!(
+        ok && out.contains("Nothing to write: every file is there"),
+        "{out}"
+    );
+    // no file was pushed or sent anywhere: gh saw no call for them
+    assert!(calls(&f).iter().all(|c| !c.contains("contents")));
+
+    // spec-wave's own commands run its own CLI, in the folder of the file
+    let cli = f.root.join("bin/spec-wave");
+    std::fs::write(
+        &cli,
+        format!(
+            "#!/bin/sh\nprintf '%s | %s\\n' \"$PWD\" \"$*\" >> '{}/spec-wave-calls'\n[ \"$1\" = uninstall ] && exit 3\nexit 0\n",
+            f.root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let own = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-mux"))
+            .arg("project")
+            .args(args)
+            .env("HOME", f.root.join("home"))
+            .env("AGENT_MUX_SPEC_WAVE", &cli)
+            .current_dir(&f.root)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+        )
+    };
+    let dir = f.repo.to_str().unwrap();
+    let (code, out) = own(&["mode", "local", "--dir", dir]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("spec-wave's own command"), "{out}");
+    let (code, _) = own(&["spec-wave", "repo", "link", "api", "acme/api", "--dir", dir]);
+    assert_eq!(code, Some(0));
+    // its exit code is the command's
+    let (code, _) = own(&["uninstall", "--dir", dir]);
+    assert_eq!(code, Some(3));
+    let said = std::fs::read_to_string(f.root.join("spec-wave-calls")).unwrap();
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            format!("{dir} | mode local"),
+            format!("{dir} | repo link api acme/api"),
+            format!("{dir} | uninstall"),
+        ]
+    );
+    // the file is as `init` wrote it: agent-mux changed nothing in it
+    assert!(
+        std::fs::read_to_string(file(&f))
+            .unwrap()
+            .contains("\"role\": \"hub\"")
+    );
+}
