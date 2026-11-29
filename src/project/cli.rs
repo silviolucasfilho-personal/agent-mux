@@ -2,7 +2,7 @@
 //! a Project. Phase 1: every command reads.
 
 use super::config::{self, ProjectConfig};
-use super::contract::{LABEL_QA, stage_plain};
+use super::contract::{FIELD_STAGE, LABEL_QA, STAGE_ORDER, stage_plain};
 use super::next::{self, Decision};
 use super::run::{self as steps, Planned};
 use super::{DocState, Item, ItemType, Snapshot, doctor, ops, order, snapshot, stage, store};
@@ -25,16 +25,38 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
   agent-mux project init --role code --hub <owner/repo> [--repo <owner/repo>] [--workflows] [--yes]
         a code repository of a hub: only the file is written (and, with
         --workflows, its two dispatchers)
-  agent-mux project files [--workflows] [--no-tech-context] [--yes]
+  agent-mux project files [--workflows] [--no-tech-context] [--update] [--yes]
         spec-wave's own files in a repository that has .spec-wave.json: without
-        --yes, what each would be (write, there, differs, kept). It writes only a
-        file that is absent, in the checkout, and replaces none
-  agent-mux project update|refresh|mode|uninstall|repo […]
+        --yes, what each would be (write, there, differs, kept). It writes a file
+        that is absent, in the checkout; --update also replaces a workflow or an
+        issue template that is not this version's. tech_context.yml is yours and
+        is never replaced
+  agent-mux project mode [actions|local] [--yes]
+        where the flow's document steps run. Alone: what the file and the
+        repository variable SPEC_WAVE_EXECUTION say, and whether they agree. With
+        a mode and --yes: both are written (the variable needs admin; when it
+        cannot be written the command says so and exits 1)
+  agent-mux project repo list [--json] | link <slug> <owner/repo> [--yes] | unlink <slug> [--yes]
+        the code repositories of a hub: repositories[] of .spec-wave.json in this
+        checkout, and the label repo:<slug> on the hub
+  agent-mux project refresh --config|--stages [--yes]
+        --stages adds the canonical stages the board's field Etapa lacks, every
+        option that is there keeping its id; --config brings .spec-wave.json up to
+        the board (its ids) and to this version
+  agent-mux project update [--skip-config] [--skip-files] [--skip-labels] [--force-labels] [--yes]
+        the installation brought up to this version of the flow: .spec-wave.json,
+        the workflows and issue templates in the checkout, and the labels (a
+        discontinued label on an open issue is kept unless --force-labels)
+  agent-mux project uninstall [--skip-labels] [--skip-files] [--keep-config] [--yes]
+        removes what init put there: the flow's labels (from every issue), its
+        files in the checkout and .spec-wave.json. Never the board
+        each of the five: without --yes only what would change. They are the only
+        commands that change a .spec-wave.json that exists, serialized as
+        spec-wave's own CLI writes it. Files are changed in the checkout, for you
+        to commit; nothing is pushed
   agent-mux project spec-wave <command> […]
-        spec-wave's own commands, run by its own CLI in the folder of the file:
-        they change .spec-wave.json, the installed workflows, the board's options
-        or the repository variable, which agent-mux never changes itself. The CLI
-        is `spec-wave` on PATH, else `npx @spec-wave/cli@<the file's version>`
+        spec-wave's own CLI, run in the folder of the file: `spec-wave` on PATH,
+        else `npx @spec-wave/cli@<the file's version>`
 
   agent-mux project doctor [--json]          what can be read, and what to fix
   agent-mux project sync                     read the Project from GitHub into the cache
@@ -119,7 +141,13 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
         (a Bug closed, a blocked scenario) and refuses to start when nothing did.
         --container runs each target in a container of its own (docker), from the
         image of `qa.lead.container.image` or --image, in place of a worktree
-        here; the image must hold what runs inside (`agent-mux project qa`)
+        here; the image must hold what runs inside (`agent-mux project qa`). The
+        sessions inside keep a trace store of their own, copied to this machine
+        when the target ends
+  agent-mux project qa-trail image [--tag T] [--source DIR] [--no-harness] [--yes]
+        an image for --container: a Linux build of agent-mux (from a checkout of
+        it, --source or this folder), git, gh and Claude Code. Without --yes, the
+        Dockerfile and the build command
   agent-mux project qa-trail report <milestone> [--cycle N] [--json]
         print a cycle's report, the last one by default
 
@@ -184,8 +212,8 @@ The folder (or one above it) must hold .spec-wave.json. In a code repository
 the Project shown is its hub's. A read is cached for `cache.ttlSec` of that
 file (600 s when unset): --refresh reads again, --cached never does.
 The commands of the first block only read. The others write to GitHub (issues,
-labels, comments, the board) and never to .spec-wave.json. docs/project.md has
-the rest.";
+labels, comments, the board); only mode, repo, refresh, update and uninstall
+change a .spec-wave.json that exists. docs/project.md has the rest.";
 
 const VALUE_FLAGS: &[&str] = &[
     "--dir",
@@ -240,6 +268,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--wait",
     "--image",
     "--container-command",
+    "--tag",
+    "--source",
 ];
 
 struct Args {
@@ -429,9 +459,11 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("init") => cmd_init(&a),
         Some("files") => cmd_files(&a),
-        Some(c @ ("update" | "refresh" | "mode" | "uninstall" | "repo")) => {
-            cmd_spec_wave(Some(c), rest)
-        }
+        Some("mode") => cmd_mode(&a),
+        Some("repo") => cmd_repo(&a),
+        Some("refresh") => cmd_refresh(&a),
+        Some("update") => cmd_update(&a),
+        Some("uninstall") => cmd_uninstall(&a),
         Some("spec-wave") => cmd_spec_wave(None, rest),
         Some("doctor") => cmd_doctor(&a),
         Some("sync") => cmd_sync(&a),
@@ -684,7 +716,7 @@ fn run_by_action(a: &Args, e: &Env, n: u64, label: &str, what: &str) -> anyhow::
     let hub = e.cfg.hub_repo().slug();
     if e.cfg.execution == super::config::ExecutionMode::Local {
         anyhow::bail!(
-            "the engine is `actions`, and `execution.mode` is `local` in .spec-wave.json: no workflow answers a label there. Run it with `--engine own`, or arm the workflows (spec-wave's `mode`)"
+            "the engine is `actions`, and `execution.mode` is `local` in .spec-wave.json: no workflow answers a label there. Run it with `--engine own`, or arm the workflows (`agent-mux project mode actions --yes`)"
         );
     }
     if a.flag("--dry-run") {
@@ -2040,13 +2072,75 @@ async fn cmd_qa(a: &Args) -> anyhow::Result<()> {
 /// milestone (spec §34), the port of spec-wave's `qa-lead`. `plan` writes
 /// the QA plans that are missing; `run` is one cycle of `project qa` over
 /// the Features in QA; `report` prints a cycle's report.
+/// `agent-mux project qa-trail image [--tag T] [--source DIR]
+/// [--no-harness] [--yes]` (spec §43.11): the image a containerized
+/// cycle runs its targets in. It needs a Linux build of agent-mux, so
+/// its context is a checkout of agent-mux; nothing is written there.
+fn qa_trail_image(a: &Args) -> anyhow::Result<()> {
+    use super::container;
+    let source = match a.value("--source") {
+        Some(d) => PathBuf::from(d),
+        None => std::env::current_dir()?,
+    };
+    let source = source
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", source.display()))?;
+    if !container::is_source(&source) {
+        anyhow::bail!(
+            "{} is not a checkout of agent-mux (no Cargo.toml of the package): the image holds a Linux build of it, made from its source. Name the checkout with --source <dir>",
+            source.display()
+        );
+    }
+    let tag = a.value("--tag").unwrap_or(container::IMAGE_TAG);
+    let dir = crate::tracing::analysis::default_snapshot_dir().join("project-qa-image");
+    let args = container::image_build(&dir, &source, tag, !a.flag("--no-harness"))
+        .map_err(|x| anyhow::anyhow!(x))?;
+    println!(
+        "The image `{tag}`: agent-mux (built from {}), git, gh{}",
+        source.display(),
+        if a.flag("--no-harness") {
+            ""
+        } else {
+            " and Claude Code"
+        }
+    );
+    println!("  Dockerfile: {}", dir.join("Dockerfile").display());
+    println!("  {} {}", container::docker(), args.join(" "));
+    if !go(a) {
+        println!(
+            "Nothing was built. Run it again with --yes (the first build compiles agent-mux: several minutes)."
+        );
+        return Ok(());
+    }
+    container::available().map_err(|x| anyhow::anyhow!("docker does not answer: {x}"))?;
+    let status = std::process::Command::new(container::docker())
+        .args(&args)
+        .status()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", container::docker()))?;
+    if !status.success() {
+        anyhow::bail!("the build failed: its output is above");
+    }
+    println!("Built `{tag}`. Use it with:");
+    println!("  agent-mux project qa-trail run <milestone> --image {tag}");
+    println!(
+        "  or set `qa.lead.container.image` to \"{tag}\" in .spec-wave.json and pass --container"
+    );
+    println!(
+        "The harness inside needs its credential: declare it under `qa.lead.container.env` (an empty value takes this machine's)."
+    );
+    Ok(())
+}
+
 async fn cmd_qa_trail(a: &Args) -> anyhow::Result<()> {
     use super::trail;
     use std::collections::BTreeMap;
     let action = a.positional.first().map(String::as_str).unwrap_or("");
+    if action == "image" {
+        return qa_trail_image(a);
+    }
     if !matches!(action, "plan" | "run" | "report") {
         anyhow::bail!(
-            "usage: agent-mux project qa-trail plan|run|report <milestone> (its number, or its title)"
+            "usage: agent-mux project qa-trail plan|run|report <milestone> (its number, or its title), or qa-trail image"
         );
     }
     let reference = a.positional.get(1..).unwrap_or_default().join(" ");
@@ -2683,16 +2777,40 @@ async fn cmd_qa_trail(a: &Args) -> anyhow::Result<()> {
                             c.origin.as_deref(),
                             &c.command,
                         );
+                        // the sessions inside keep a trace store of their
+                        // own, copied here when the target ends
+                        let traces = log.with_extension("traces");
+                        let traces = std::fs::create_dir_all(&traces).is_ok().then_some(traces);
+                        let script = if traces.is_some() {
+                            container::traced(&script)
+                        } else {
+                            script
+                        };
                         match container::run(
                             &format!("{}-c{cycle}", t.issue),
-                            &hub_root,
-                            &c.env,
-                            &c.image,
-                            &script,
+                            &container::Job {
+                                checkout: &hub_root,
+                                traces: traces.as_deref(),
+                                env: &c.env,
+                                image: &c.image,
+                                script: &script,
+                            },
                             timeout,
                             &log,
                         ) {
-                            Ok(end) => timed_out = end.timed_out,
+                            Ok(end) => {
+                                timed_out = end.timed_out;
+                                if let Some(store) = traces
+                                    .map(|d| d.join("traces.db"))
+                                    .filter(|f| f.exists())
+                                {
+                                    println!(
+                                        "  the sessions of #{} are in a trace store of their own: AGENT_MUX_TRACE_DB={} agent-mux trace sessions",
+                                        t.issue,
+                                        store.display()
+                                    );
+                                }
+                            }
                             Err(x) => {
                                 println!("  ! qa {} did not start in a container: {x}", t.issue)
                             }
@@ -3231,8 +3349,11 @@ async fn cmd_run(a: &Args) -> anyhow::Result<()> {
     let harness =
         harness_of(a.value("--harness"), Harness::Claude).map_err(|x| anyhow::anyhow!(x))?;
     let critic = harness_of(a.value("--critic"), harness).map_err(|x| anyhow::anyhow!(x))?;
-    // a step is decided on what GitHub says now, documents included
-    e.fresh = Fresh::Refresh;
+    // a step is decided on what GitHub says now, documents included;
+    // only an explicit `--cached` decides it on the last read
+    if !a.flag("--cached") {
+        e.fresh = Fresh::Refresh;
+    }
     let s = snap(&e)?;
     let item = s
         .item(n)
@@ -3336,7 +3457,12 @@ async fn cmd_run(a: &Args) -> anyhow::Result<()> {
             .map_err(|x| anyhow::anyhow!("[project] {x}"))?
             .unwrap_or_default(),
     };
+    // applying a draft is the operator's approval: without `--apply` the
+    // label is not put, and the draft is previewed below as always
+    let unapproved =
+        matches!(planned, Planned::Apply) && !a.flag("--apply") && !a.flag("--dry-run");
     if engine == super::actions::Engine::Actions
+        && !unapproved
         && let Some((label, what)) = super::actions::trigger_of(&planned)
     {
         return run_by_action(a, &e, n, label, &what);
@@ -4755,19 +4881,36 @@ fn cmd_files(a: &Args) -> anyhow::Result<()> {
     if !a.flag("--workflows") {
         println!("  the workflows and the issue templates are written with --workflows");
     }
+    // `--update` also replaces a workflow or a template that is not
+    // this version's (spec §43.7); the scaffold is the team's and never is
+    let update = a.flag("--update");
     let to_write = plan
         .iter()
-        .filter(|f| f.state == files::State::Write)
+        .filter(|f| f.state == files::State::Write || (update && f.state == files::State::Differs))
         .count();
     if to_write == 0 {
-        println!("Nothing to write: every file is there.");
+        println!(
+            "{}",
+            if plan.iter().any(|f| f.state == files::State::Differs) {
+                "Nothing to write: every file is there. --update replaces the ones that differ."
+            } else {
+                "Nothing to write: every file is there."
+            }
+        );
         return Ok(());
     }
     if !a.flag("--yes") || a.flag("--dry-run") {
-        println!("Nothing was written. Run it again with --yes to write {to_write} file(s).");
+        println!(
+            "Nothing was written. Run it again with --yes to write {to_write} file(s){}.",
+            if update {
+                ", replacing the ones that differ"
+            } else {
+                ""
+            }
+        );
         return Ok(());
     }
-    let written = files::write(&root, &plan).map_err(|e| anyhow::anyhow!(e))?;
+    let written = files::write_with(&root, &plan, update).map_err(|e| anyhow::anyhow!(e))?;
     for path in &written {
         println!("  wrote     {path}");
     }
@@ -4775,6 +4918,422 @@ fn cmd_files(a: &Args) -> anyhow::Result<()> {
         "Wrote {} file(s) in the checkout. Commit them; nothing was pushed.",
         written.len()
     );
+    Ok(())
+}
+
+/// The folder's own file, for the commands that change it.
+fn admin_local(a: &Args) -> anyhow::Result<super::admin::Local> {
+    let dir = match a.value("--dir") {
+        Some(d) => PathBuf::from(d),
+        None => std::env::current_dir()?,
+    };
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+    super::admin::Local::load(&dir).map_err(|x| anyhow::anyhow!(x))
+}
+
+/// Whether a plan is to be written: only on `--yes`, never on
+/// `--dry-run`.
+fn go(a: &Args) -> bool {
+    a.flag("--yes") && !a.flag("--dry-run")
+}
+
+/// `agent-mux project mode [actions|local] [--yes]` (spec §43.2): where
+/// the flow's document steps run. Both sides of the switch are written,
+/// the file and the repository variable; writing one alone is the
+/// defect the command is there to avoid.
+fn cmd_mode(a: &Args) -> anyhow::Result<()> {
+    use super::admin::{self, Var};
+    let local = admin_local(a)?;
+    let tools = Tools::default();
+    let var = match local.repo() {
+        Some(repo) => Var::read(&tools, &local.root, &repo.slug()),
+        None => Var::Unknown(".spec-wave.json names no owner/repo".into()),
+    };
+    let Some(target) = a.positional.first() else {
+        // no argument: the report
+        let state = admin::describe_mode(
+            admin::configured_mode(&local.config),
+            &var,
+            &admin::unguarded_workflows(&local.root),
+        );
+        println!("{}", state.summary);
+        for note in &state.notes {
+            println!("  • {note}");
+        }
+        for fix in &state.fixes {
+            println!("  ! {fix}");
+        }
+        if state.health == admin::Health::Problem {
+            std::process::exit(1);
+        }
+        return Ok(());
+    };
+    let target = admin::parse_mode(target).map_err(|x| anyhow::anyhow!(x))?;
+    let plan = admin::mode_plan(&local, var, target).map_err(|x| anyhow::anyhow!(x))?;
+    if plan.nothing_to_do() {
+        println!("Already `{target}`: the file and the repository variable agree. Nothing to do.");
+        return Ok(());
+    }
+    println!("Mode {} → {target}:", plan.current);
+    for line in plan.lines() {
+        println!("{line}");
+    }
+    if !go(a) {
+        println!("Nothing was written. Run it again with --yes.");
+        return Ok(());
+    }
+    let ok = admin::mode_write(&tools, &local, &plan, &mut |line| println!("  {line}"))
+        .map_err(|x| anyhow::anyhow!(x))?;
+    println!(
+        "{}",
+        if target == "local" {
+            "Local mode: run a step with `agent-mux project run <issue>`."
+        } else {
+            "Actions mode: the trigger labels fire the workflows again."
+        }
+    );
+    if !ok {
+        // the file says one thing and GitHub another: not a success
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `agent-mux project repo list|link <slug> <owner/repo>|unlink <slug>`
+/// (spec §43.3): the code repositories of a hub. Only the file in this
+/// checkout is edited (the operator commits it), plus the label
+/// `repo:<slug>` on the hub.
+fn cmd_repo(a: &Args) -> anyhow::Result<()> {
+    use super::admin;
+    use super::config::RepoRef;
+    use super::config_file as cf;
+    let local = admin_local(a)?;
+    let action = a.positional.first().map(String::as_str).unwrap_or("list");
+    let hub = admin::hub_only(&local).map_err(|x| anyhow::anyhow!(x))?;
+    let tools = Tools::default();
+    match action {
+        "list" => {
+            let repos = admin::code_repositories(&local.config);
+            if a.flag("--json") {
+                let list: Vec<Value> = repos
+                    .iter()
+                    .map(|r| json!({ "slug": r.slug, "owner": r.owner, "repo": r.repo }))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "hub": { "owner": hub.owner, "repo": hub.repo },
+                        "repositories": list,
+                    }))?
+                );
+            } else if repos.is_empty() {
+                println!(
+                    "No code repository is linked to the hub {} (one repository).",
+                    hub.slug()
+                );
+            } else {
+                println!("Hub {}: {} code repository(ies)", hub.slug(), repos.len());
+                for r in &repos {
+                    println!(
+                        "  {:<16} → {}/{}  (label repo:{})",
+                        r.slug, r.owner, r.repo, r.slug
+                    );
+                }
+            }
+            Ok(())
+        }
+        "unlink" => {
+            let slug = a.positional.get(1).ok_or_else(|| {
+                anyhow::anyhow!("which one? agent-mux project repo unlink <slug>")
+            })?;
+            let change = cf::plan(&local.path, |c| admin::unlink_repository(c, slug))
+                .map_err(|x| anyhow::anyhow!(x))?;
+            println!(
+                "{slug} would leave repositories[] of .spec-wave.json. The labels repo:{slug} on issues are history and stay."
+            );
+            if !go(a) {
+                println!("Nothing was written. Run it again with --yes.");
+                return Ok(());
+            }
+            cf::write(&local.path, &change).map_err(|x| anyhow::anyhow!(x))?;
+            println!("{slug} unlinked. Commit .spec-wave.json.");
+            Ok(())
+        }
+        "link" => {
+            let usage = "agent-mux project repo link <slug> <owner/repo>";
+            let slug = a
+                .positional
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("which slug? {usage}"))?;
+            let target = a
+                .positional
+                .get(2)
+                .and_then(|r| RepoRef::parse(r))
+                .ok_or_else(|| anyhow::anyhow!("give the repository as owner/repo: {usage}"))?;
+            let mut linked = false;
+            let change = cf::plan(&local.path, |c| {
+                linked = admin::link_repository(c, slug, &target)?;
+                Ok(())
+            })
+            .map_err(|x| anyhow::anyhow!(x))?;
+            if !linked {
+                println!(
+                    "{slug} → {} is linked already. Nothing to do.",
+                    target.slug()
+                );
+                return Ok(());
+            }
+            // a slug that points nowhere would only show at the first Story
+            admin::reachable(&tools, &local.root, &target).map_err(|x| anyhow::anyhow!(x))?;
+            let label = admin::repo_label(slug);
+            println!(
+                "{slug} → {} would enter repositories[] of .spec-wave.json, and the label {} would be created on {} when it is not there.",
+                target.slug(),
+                label.name,
+                hub.slug()
+            );
+            if !go(a) {
+                println!("Nothing was written. Run it again with --yes.");
+                return Ok(());
+            }
+            cf::write(&local.path, &change).map_err(|x| anyhow::anyhow!(x))?;
+            println!("  {slug} → {} linked", target.slug());
+            match admin::ensure_label(&tools, &local.root, &hub.slug(), &label) {
+                Ok(true) => println!("  label {} created on {}", label.name, hub.slug()),
+                Ok(false) => println!("  label {} is there on {}", label.name, hub.slug()),
+                Err(x) => println!(
+                    "  ! the label {} was not created: {x} (applying a decomposition tries again)",
+                    label.name
+                ),
+            }
+            println!("Next:");
+            println!(
+                "  1. Commit .spec-wave.json (the hub's workflows read repositories[] from the default branch)."
+            );
+            println!(
+                "  2. In the code repository: agent-mux project init --role code --repo {} --hub {} --yes",
+                target.slug(),
+                hub.slug()
+            );
+            println!(
+                "  3. In a Story, write `**Repos:** {slug}` in decomposition.md (it becomes the label {}).",
+                label.name
+            );
+            Ok(())
+        }
+        other => anyhow::bail!(
+            "\"{other}\" is not an action: repo list, repo link <slug> <owner/repo> or repo unlink <slug>"
+        ),
+    }
+}
+
+/// `agent-mux project refresh --config|--stages [--yes]` (spec §43.4):
+/// the file brought up to the board as it is, and the canonical stages
+/// the board's `Etapa` lacks added to it.
+fn cmd_refresh(a: &Args) -> anyhow::Result<()> {
+    use super::admin;
+    use super::config_file as cf;
+    if !a.flag("--config") && !a.flag("--stages") {
+        anyhow::bail!(
+            "nothing to do: `refresh --config` brings .spec-wave.json up to the board, `--stages` adds the canonical stages the field `Etapa` lacks"
+        );
+    }
+    let local = admin_local(a)?;
+    if local.is_code() {
+        anyhow::bail!("this is a code repository: the board is its hub's, and so is `refresh`");
+    }
+    let tools = Tools::default();
+    let mut board = admin::read_board(&tools, &local).map_err(|x| anyhow::anyhow!(x))?;
+    println!("Board {} (#{})", board.title, board.number);
+    if a.flag("--stages") {
+        let current = board
+            .select(FIELD_STAGE)
+            .map(|(_, _, options)| options.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!("the board has no field `{FIELD_STAGE}`: nothing to synchronize")
+            })?;
+        let plan = admin::plan_stage_sync(&current);
+        if plan.missing.is_empty() {
+            println!(
+                "  the field `{FIELD_STAGE}` has the {} canonical stages already",
+                STAGE_ORDER.len()
+            );
+        } else {
+            println!("  + add: {}", plan.missing.join(", "));
+            if !plan.preserved.is_empty() {
+                println!(
+                    "  = keep (outside the canonical flow): {}",
+                    plan.preserved.join(", ")
+                );
+            }
+            println!(
+                "  = keep (canonical, there already): {}",
+                current.len() - plan.preserved.len()
+            );
+            println!(
+                "  result: {} options, each one that is there with its own id. None is removed.",
+                plan.ordered.len()
+            );
+            if !go(a) {
+                println!("Nothing was sent to GitHub. Run it again with --yes.");
+                return Ok(());
+            }
+            let (after, check) = admin::sync_stages(&tools, &local, &board, &plan)
+                .map_err(|x| anyhow::anyhow!(x))?;
+            if !check.lost.is_empty() {
+                anyhow::bail!(
+                    "options that were there are GONE: {}. The items that were on them have no stage now: make the column again with the same name and place the items",
+                    check.lost.join(", ")
+                );
+            }
+            if !check.recreated.is_empty() {
+                anyhow::bail!(
+                    "options were made again with a new id: {}. The items that were on them lost their stage: place them on the board again. This is a defect of the command, not of your board",
+                    check.recreated.join(", ")
+                );
+            }
+            if check.still_missing.is_empty() {
+                println!("  stages added: {}", plan.missing.join(", "));
+            } else {
+                println!(
+                    "  ! canonical stages still missing: {}",
+                    check.still_missing.join(", ")
+                );
+            }
+            // the file holds the options' ids: what follows writes the new ones
+            board = after;
+        }
+        if !a.flag("--config") {
+            println!(
+                "Run `agent-mux project refresh --config --yes` to bring .spec-wave.json up to it."
+            );
+            return Ok(());
+        }
+    }
+    let now = super::init::iso_now();
+    let change = cf::plan(&local.path, |c| {
+        admin::regenerate(c, Some(&board), &now);
+        Ok(())
+    })
+    .map_err(|x| anyhow::anyhow!(x))?;
+    let names: Vec<&str> = board.selects.iter().map(|(n, _, _)| n.as_str()).collect();
+    println!(
+        "  .spec-wave.json: version {}, the board's title, url, id and number, and the ids of {}",
+        super::init::CLI_VERSION,
+        if names.is_empty() {
+            "no field".to_string()
+        } else {
+            names.join(", ")
+        }
+    );
+    if !names.contains(&FIELD_STAGE) {
+        println!("  ! the board has no field `{FIELD_STAGE}`");
+    }
+    if !go(a) {
+        println!("Nothing was written. Run it again with --yes.");
+        return Ok(());
+    }
+    cf::write(&local.path, &change).map_err(|x| anyhow::anyhow!(x))?;
+    println!(
+        "  .spec-wave.json updated. Commit it now: it holds the ids of the board's options, and whoever clones the repository (the fleet, GitHub Actions) reads the committed one."
+    );
+    Ok(())
+}
+
+/// `agent-mux project update [--yes]` (spec §43.5): the installation
+/// brought up to this version of the flow: the file, the workflows and
+/// the issue templates in the checkout, and the labels.
+fn cmd_update(a: &Args) -> anyhow::Result<()> {
+    use super::admin;
+    let local = admin_local(a)?;
+    let tools = Tools::default();
+    if local.is_code() {
+        println!(
+            "role \"code\": the labels and the flow's workflows are the hub's; this repository has its two dispatchers"
+        );
+    }
+    let plan = admin::update_plan(
+        &tools,
+        &local,
+        admin::Skip {
+            config: a.flag("--skip-config"),
+            files: a.flag("--skip-files"),
+            labels: a.flag("--skip-labels"),
+        },
+        &super::init::iso_now(),
+    );
+    println!(
+        "Update to spec-wave {} in {}",
+        super::init::CLI_VERSION,
+        local.root.display()
+    );
+    for line in plan.lines() {
+        println!("{line}");
+    }
+    if plan.total() == 0 {
+        println!("Everything is up to date. Nothing to do.");
+        return Ok(());
+    }
+    if !go(a) {
+        println!(
+            "Nothing was written ({} item(s) out of date). Run it again with --yes.",
+            plan.total()
+        );
+        return Ok(());
+    }
+    admin::update_write(
+        &tools,
+        &local,
+        &plan,
+        a.flag("--force-labels"),
+        &mut |line| println!("  {line}"),
+    )
+    .map_err(|x| anyhow::anyhow!(x))?;
+    println!(
+        "Done. Commit what changed in the checkout (.spec-wave.json, .github/): nothing was pushed."
+    );
+    Ok(())
+}
+
+/// `agent-mux project uninstall [--yes]` (spec §43.6): what `init` put
+/// there, taken away. Never the board.
+fn cmd_uninstall(a: &Args) -> anyhow::Result<()> {
+    use super::admin;
+    let local = admin_local(a)?;
+    let tools = Tools::default();
+    let plan = admin::uninstall_plan(
+        &tools,
+        &local,
+        admin::Keep {
+            labels: a.flag("--skip-labels"),
+            files: a.flag("--skip-files"),
+            config: a.flag("--keep-config"),
+        },
+    );
+    println!(
+        "Uninstall spec-wave from {} ({})",
+        if plan.repo.is_empty() {
+            "?"
+        } else {
+            &plan.repo
+        },
+        local.root.display()
+    );
+    for line in plan.lines() {
+        println!("{line}");
+    }
+    if plan.total() == 0 {
+        println!("Nothing to remove.");
+        return Ok(());
+    }
+    if !go(a) {
+        println!("Nothing was removed. Run it again with --yes.");
+        return Ok(());
+    }
+    admin::uninstall_write(&tools, &local, &plan, &mut |line| println!("  {line}"));
+    println!("Done. Remember the board, if you want it gone.");
     Ok(())
 }
 
@@ -4806,14 +5365,11 @@ fn spec_wave_command(version: &str) -> Result<Vec<String>, String> {
     )
 }
 
-/// `project update|refresh|mode|uninstall|repo …` and `project spec-wave
-/// …`: spec-wave's own commands, run by its own CLI (spec §42.13).
-///
-/// They change what agent-mux never changes: a `.spec-wave.json` that
-/// exists (spec-wave serializes it byte for byte), the installed
-/// workflows, the board's options, the repository variable. So agent-mux
-/// does not port them: it finds the CLI, says the command, and runs it in
-/// the folder of the file with the terminal handed over.
+/// `project spec-wave …`: spec-wave's own CLI, for whatever agent-mux has
+/// no command of its own for (spec §42.13; `mode`, `repo`, `refresh`,
+/// `update` and `uninstall` are native since §43). It finds the CLI, says
+/// the command, and runs it in the folder of the file with the terminal
+/// handed over.
 fn cmd_spec_wave(command: Option<&str>, raw: &[String]) -> anyhow::Result<()> {
     // `--dir` is agent-mux's: it chooses the folder and is not passed on
     let mut dir: Option<PathBuf> = None;

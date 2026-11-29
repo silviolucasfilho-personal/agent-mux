@@ -234,7 +234,7 @@ fn a_code_repository_and_what_is_refused() {
 }
 
 #[test]
-fn spec_waves_files_are_written_only_where_absent_and_its_commands_run_its_own_cli() {
+fn spec_waves_files_are_written_only_where_absent_and_its_own_cli_is_one_command_away() {
     let f = fx("hub");
     // without --yes the files are a plan
     let (ok, out) = run(&f, &["--workflows"]);
@@ -319,7 +319,7 @@ fn spec_waves_files_are_written_only_where_absent_and_its_commands_run_its_own_c
     // no file was pushed or sent anywhere: gh saw no call for them
     assert!(calls(&f).iter().all(|c| !c.contains("contents")));
 
-    // spec-wave's own commands run its own CLI, in the folder of the file
+    // `project spec-wave …` runs spec-wave's own CLI, in the folder of the file
     let cli = f.root.join("bin/spec-wave");
     std::fs::write(
         &cli,
@@ -345,13 +345,13 @@ fn spec_waves_files_are_written_only_where_absent_and_its_commands_run_its_own_c
         )
     };
     let dir = f.repo.to_str().unwrap();
-    let (code, out) = own(&["mode", "local", "--dir", dir]);
+    let (code, out) = own(&["spec-wave", "mode", "local", "--dir", dir]);
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("spec-wave's own command"), "{out}");
     let (code, _) = own(&["spec-wave", "repo", "link", "api", "acme/api", "--dir", dir]);
     assert_eq!(code, Some(0));
     // its exit code is the command's
-    let (code, _) = own(&["uninstall", "--dir", dir]);
+    let (code, _) = own(&["spec-wave", "uninstall", "--dir", dir]);
     assert_eq!(code, Some(3));
     let said = std::fs::read_to_string(f.root.join("spec-wave-calls")).unwrap();
     let lines: Vec<&str> = said.lines().collect();

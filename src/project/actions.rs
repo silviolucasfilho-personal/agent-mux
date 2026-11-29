@@ -44,8 +44,7 @@ impl Engine {
 
 /// The label that fires spec-wave's workflow for a planned step, and
 /// what the step is, for a reader. `None`: the step has no Action of its
-/// own (a build, a validation, the audit of a spec), and agent-mux runs
-/// it.
+/// own (a build, the audit of a spec), and agent-mux runs it.
 pub fn trigger_of(planned: &Planned) -> Option<(&'static str, String)> {
     match planned {
         Planned::Generate(g) => {
@@ -72,6 +71,15 @@ pub fn trigger_of(planned: &Planned) -> Option<(&'static str, String)> {
             };
             Some((label, format!("audit {}", job.kind.document())))
         }
+        // `validate.yml` answers `spec-wave:ready`
+        Planned::Validate => Some((LABEL_READY, "validate the documents".to_string())),
+        // `decompose.yml` answers `spec-wave:decompose-apply`: it creates
+        // the Stories and Tasks of the reviewed draft. The label is the
+        // approval, so the caller applies it only on `--apply`
+        Planned::Apply => Some((
+            LABEL_DECOMPOSE_APPLY,
+            "apply the reviewed draft".to_string(),
+        )),
         _ => None,
     }
 }
@@ -231,6 +239,26 @@ pub fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_validation_and_an_apply_have_their_trigger_and_a_stop_has_none() {
+        assert_eq!(
+            trigger_of(&Planned::Validate).map(|t| t.0),
+            Some("spec-wave:ready")
+        );
+        assert_eq!(
+            trigger_of(&Planned::Apply).map(|t| t.0),
+            Some("spec-wave:decompose-apply")
+        );
+        assert!(
+            trigger_of(&Planned::NeedsHuman {
+                kind: Kind::Plan,
+                attempt: 3,
+                max: 3
+            })
+            .is_none()
+        );
+    }
 
     fn run(id: u64, status: &str, conclusion: &str) -> Run {
         Run {

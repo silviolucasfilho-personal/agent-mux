@@ -11,7 +11,11 @@
 //!
 //! **The image is the team's.** It must hold what the command inside
 //! needs: by default `agent-mux project qa`, so agent-mux itself (a Linux
-//! build), a harness and `gh`. agent-mux installs nothing in it.
+//! build), a harness and `gh`. `agent-mux project qa-trail image` builds
+//! one that does ([`dockerfile`]), from a checkout of agent-mux; a team
+//! with an environment of its own builds its image `FROM` it. The
+//! sessions inside write a trace store of their own, copied to this
+//! machine when the target ends ([`traced`]).
 //!
 //! Probed with `docker run --help` (29.7.2) on 2026-11-28: `--rm`,
 //! `--name`, `--network`, `-v`, `-w`, `-e NAME` (the value is taken from
@@ -136,12 +140,81 @@ pub fn script(
     lines.join("\n")
 }
 
+/// Where a container keeps its trace store while it runs, and where the
+/// host's folder for it is mounted.
+const TRACES_INSIDE: &str = "/tmp/agent-mux-traces";
+const TRACES_MOUNT: &str = "/agent-mux-traces";
+
+/// A script whose sessions leave their traces on this machine (spec
+/// §43.11). The store is kept on the container's own disk while it runs
+/// (SQLite's write-ahead log does not work on every bind mount) and
+/// copied to the mounted folder when the script ends, however it ends.
+pub fn traced(script: &str) -> String {
+    format!(
+        "mkdir -p {TRACES_INSIDE}\nexport AGENT_MUX_TRACE_DB={TRACES_INSIDE}/traces.db\ntrap 'cp -f {TRACES_INSIDE}/traces.db* {TRACES_MOUNT}/ 2>/dev/null || true' EXIT\n{script}"
+    )
+}
+
+/// The Dockerfile of an image that holds what the default command needs
+/// (spec §43.11): a Linux build of agent-mux from a checkout of it,
+/// `git`, `gh` and, unless it is left out, Claude Code. Written and
+/// built by `agent-mux project qa-trail image`.
+pub fn dockerfile(harness: bool) -> String {
+    include_str!("qa_image.Dockerfile").replace(
+        "{{HARNESS}}",
+        if harness {
+            "RUN npm install -g @anthropic-ai/claude-code"
+        } else {
+            "# no harness: add yours in an image built FROM this one"
+        },
+    )
+}
+
+/// What the build leaves out of its context: the build folders are
+/// gigabytes, and none of this is needed to compile.
+pub const DOCKERIGNORE: &str = "target\n.git\n.loop-worktrees\nlaunch-kit\nnode_modules\n";
+
+/// The default tag of the image.
+pub const IMAGE_TAG: &str = "agent-mux-qa:local";
+
+/// Whether a folder is a checkout of agent-mux: the build's context.
+pub fn is_source(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("Cargo.toml"))
+        .is_ok_and(|t| t.lines().any(|l| l.trim() == "name = \"agent-mux\""))
+}
+
+/// Writes the Dockerfile and its ignore file in `dir` and answers the
+/// arguments of `docker build`. BuildKit reads `<Dockerfile>.dockerignore`
+/// beside the Dockerfile, so the checkout gets no file.
+pub fn image_build(
+    dir: &Path,
+    source: &Path,
+    tag: &str,
+    harness: bool,
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let file = dir.join("Dockerfile");
+    std::fs::write(&file, dockerfile(harness)).map_err(|e| format!("{}: {e}", file.display()))?;
+    let ignore = dir.join("Dockerfile.dockerignore");
+    std::fs::write(&ignore, DOCKERIGNORE).map_err(|e| format!("{}: {e}", ignore.display()))?;
+    Ok(vec![
+        "build".into(),
+        "-t".into(),
+        tag.to_string(),
+        "-f".into(),
+        file.to_string_lossy().into_owned(),
+        source.to_string_lossy().into_owned(),
+    ])
+}
+
 /// The arguments of `docker run` for one target. A variable is passed by
-/// name only: its value travels in the client's environment.
+/// name only: its value travels in the client's environment. `traces` is
+/// a folder of this machine the script's trace store is copied to.
 pub fn run_args(
     id: &str,
     network: &str,
     checkout: &Path,
+    traces: Option<&Path>,
     env: &[(String, String)],
     image: &str,
     script: &str,
@@ -161,6 +234,10 @@ pub fn run_args(
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if let Some(dir) = traces {
+        args.push("-v".into());
+        args.push(format!("{}:{TRACES_MOUNT}", dir.display()));
+    }
     for (key, _) in env {
         args.push("-e".into());
         args.push(key.clone());
@@ -238,19 +315,23 @@ pub struct Ended {
     pub timed_out: bool,
 }
 
+/// What one target's container runs, and with what.
+#[derive(Debug, Clone, Copy)]
+pub struct Job<'a> {
+    /// The hub's checkout, mounted read-only.
+    pub checkout: &'a Path,
+    /// A folder of this machine for the sessions' trace store.
+    pub traces: Option<&'a Path>,
+    pub env: &'a [(String, String)],
+    pub image: &'a str,
+    pub script: &'a str,
+}
+
 /// Runs one target in a container of its own, with a network of its own,
 /// until it ends or `timeout` passes; its output goes to `log`. The
 /// network is removed afterwards. A container past its time is removed
 /// by name, which also ends the client.
-pub fn run(
-    name: &str,
-    checkout: &Path,
-    env: &[(String, String)],
-    image: &str,
-    script: &str,
-    timeout: Duration,
-    log: &Path,
-) -> Result<Ended, String> {
+pub fn run(name: &str, job: &Job, timeout: Duration, log: &Path) -> Result<Ended, String> {
     let id = format!("{PREFIX}-{name}-{}", std::process::id());
     let network = format!("{id}-net");
     quiet(&["network", "create", &network])
@@ -259,8 +340,16 @@ pub fn run(
         let out = std::fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
         let err = out.try_clone().map_err(|e| e.to_string())?;
         let mut child = Command::new(docker())
-            .args(run_args(&id, &network, checkout, env, image, script))
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .args(run_args(
+                &id,
+                &network,
+                job.checkout,
+                job.traces,
+                job.env,
+                job.image,
+                job.script,
+            ))
+            .envs(job.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -356,6 +445,7 @@ mod tests {
             "agent-mux-qa-318-1",
             "agent-mux-qa-318-1-net",
             Path::new("/work/hub"),
+            None,
             &env,
             "ghcr.io/acme/qa:1.4",
             "echo hi",
@@ -384,5 +474,65 @@ mod tests {
             ]
         );
         assert!(!args.iter().any(|a| a.contains("secret-token")));
+        // with a folder for the traces: one more mount, before the variables
+        let traced_args = run_args(
+            "id",
+            "net",
+            Path::new("/work/hub"),
+            Some(Path::new("/host/traces")),
+            &env,
+            "image",
+            "true",
+        );
+        assert_eq!(
+            traced_args[10..12],
+            ["-v", "/host/traces:/agent-mux-traces"]
+        );
+    }
+
+    #[test]
+    fn a_traced_script_keeps_its_store_inside_and_copies_it_out_at_the_end() {
+        let s = traced("set -euo pipefail\nagent-mux project qa 7");
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(
+            lines[1],
+            "export AGENT_MUX_TRACE_DB=/tmp/agent-mux-traces/traces.db"
+        );
+        assert!(
+            lines[2].starts_with("trap 'cp -f /tmp/agent-mux-traces/traces.db* /agent-mux-traces/")
+        );
+        assert!(lines[2].ends_with("EXIT"));
+        assert_eq!(lines[3], "set -euo pipefail");
+    }
+
+    #[test]
+    fn the_image_is_built_from_a_checkout_of_agent_mux_without_touching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        assert!(!is_source(&source));
+        std::fs::write(
+            source.join("Cargo.toml"),
+            "[package]\nname = \"agent-mux\"\n",
+        )
+        .unwrap();
+        assert!(is_source(&source));
+        let out = dir.path().join("image");
+        let args = image_build(&out, &source, IMAGE_TAG, true).unwrap();
+        assert_eq!(args[..3], ["build", "-t", "agent-mux-qa:local"]);
+        assert_eq!(args[5], source.to_string_lossy());
+        let file = std::fs::read_to_string(out.join("Dockerfile")).unwrap();
+        assert!(file.contains("cargo build --release --locked --bin agent-mux"));
+        assert!(file.contains("install -y --no-install-recommends gh"));
+        assert!(file.contains("npm install -g @anthropic-ai/claude-code"));
+        assert!(!file.contains("{{"));
+        assert!(
+            std::fs::read_to_string(out.join("Dockerfile.dockerignore"))
+                .unwrap()
+                .starts_with("target\n")
+        );
+        // nothing was written in the checkout
+        assert_eq!(std::fs::read_dir(&source).unwrap().count(), 1);
+        assert!(!dockerfile(false).contains("claude-code"));
     }
 }

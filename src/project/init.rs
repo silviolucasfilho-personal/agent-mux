@@ -235,7 +235,7 @@ pub fn all_labels() -> Vec<LabelDef> {
 pub type OptionDef = (&'static str, &'static str, &'static str);
 
 /// The colours of the twelve stages, in `contract::STAGE_ORDER`'s order.
-const STAGE_COLORS: [&str; 12] = [
+pub(crate) const STAGE_COLORS: [&str; 12] = [
     "GRAY", "RED", "BLUE", "YELLOW", "YELLOW", "GREEN", "ORANGE", "PURPLE", "PINK", "YELLOW",
     "ORANGE", "GREEN",
 ];
@@ -416,7 +416,7 @@ impl BoardRead {
         Some(b)
     }
 
-    fn select(&self, name: &str) -> Option<&SelectRead> {
+    pub(crate) fn select(&self, name: &str) -> Option<&SelectRead> {
         self.selects.iter().find(|(n, _, _)| n == name)
     }
 
@@ -812,7 +812,7 @@ fn options_literal(options: &[OptionDef]) -> String {
     format!("[{}]", each.join(","))
 }
 
-fn read_board(tools: &Tools, cwd: &Path, id: &str) -> Result<BoardRead, String> {
+pub(crate) fn read_board(tools: &Tools, cwd: &Path, id: &str) -> Result<BoardRead, String> {
     let v = graphql(
         tools,
         cwd,

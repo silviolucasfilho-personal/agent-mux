@@ -421,6 +421,8 @@ case "$1" in
     for last; do :; done
     n=$(printf '%s\n' "$last" | tail -1 | sed 's/.*project qa \([0-9][0-9]*\).*/\1/')
     printf '%s\n' "${{GH_TOKEN:-none}}" >> "$d/docker-env"
+    # the script inside copies its trace store to the mounted folder
+    for a; do case "$a" in *:/agent-mux-traces) : > "${{a%%:/agent-mux-traces}}/traces.db" ;; esac; done
     cp "$d/answer-$n.json" "$d/issue-$n.json" 2>/dev/null
     ;;
 esac
@@ -480,12 +482,25 @@ exit 0
             "{call}"
         );
         assert!(
-            call.contains(&format!("-v {}:/repo:ro -w /", f.hub.display())),
+            call.contains(&format!("-v {}:/repo:ro -w / -v ", f.hub.display())),
+            "{call}"
+        );
+        // a folder of this machine for the sessions' trace store, and the
+        // script that keeps the store inside and copies it out at the end
+        assert!(
+            call.contains(&format!("-{n}.traces:/agent-mux-traces -e GITHUB_TOKEN -e GH_TOKEN acme/qa:1 bash -lc mkdir -p /tmp/agent-mux-traces")),
             "{call}"
         );
         assert!(
-            call.contains("-e GITHUB_TOKEN -e GH_TOKEN acme/qa:1 bash -lc set -euo pipefail"),
+            call.contains("export AGENT_MUX_TRACE_DB=/tmp/agent-mux-traces/traces.db"),
             "{call}"
+        );
+        assert!(call.contains("set -euo pipefail"), "{call}");
+        assert!(
+            out.contains(&format!(
+                "the sessions of #{n} are in a trace store of their own: AGENT_MUX_TRACE_DB="
+            )),
+            "{out}"
         );
         assert!(call.contains("git clone /repo /spec-wave-work"), "{call}");
         assert!(

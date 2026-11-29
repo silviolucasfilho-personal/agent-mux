@@ -249,17 +249,34 @@ pub fn get(base: &str, path: &str) -> (u16, String, String) {
 }
 
 /// `POST base+path` with a JSON body: (status, parsed JSON body).
+///
+/// The trace service gives a query two seconds and answers 504
+/// (`QUERY_TIMEOUT`, which it marks as one to try again) past them. With
+/// the whole suite running at once a query can take that long, so a 504
+/// is asked again, a few times: a query that always times out still
+/// fails the test.
 pub fn post(base: &str, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
-    let res = ureq::post(format!("{base}{path}"))
-        .config()
-        .http_status_as_error(false)
-        .build()
-        .header("content-type", "application/json")
-        .send(body.to_string().as_bytes())
-        .expect("an HTTP reply");
-    let status = res.status().as_u16();
-    let text = res.into_body().read_to_string().unwrap_or_default();
-    let json = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("{path}: body is not JSON ({e}): {text}"));
-    (status, json)
+    let once = || {
+        let res = ureq::post(format!("{base}{path}"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("content-type", "application/json")
+            .send(body.to_string().as_bytes())
+            .expect("an HTTP reply");
+        let status = res.status().as_u16();
+        let text = res.into_body().read_to_string().unwrap_or_default();
+        let json = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{path}: body is not JSON ({e}): {text}"));
+        (status, json)
+    };
+    let mut answer = once();
+    for _ in 0..4 {
+        if answer.0 != 504 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        answer = once();
+    }
+    answer
 }

@@ -22,6 +22,7 @@ mod loop_skills;
 mod loop_ui;
 mod mcp_protocol;
 mod persistent_sessions;
+mod project_admin;
 mod project_audit;
 mod project_edit;
 mod project_fleet;

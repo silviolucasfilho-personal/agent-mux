@@ -241,7 +241,7 @@ pub fn checks(cfg: &ProjectConfig, snap: &Result<Snapshot, String>, probe: &Prob
                     Status::Fail,
                     "execution mode",
                     format!(
-                        "the file says `{}` and the repository variable SPEC_WAVE_EXECUTION is `{}`: fix it with `spec-wave mode {}`",
+                        "the file says `{}` and the repository variable SPEC_WAVE_EXECUTION is `{}`: fix it with `agent-mux project mode {} --yes`",
                         mode.as_str(),
                         if v.is_empty() { "(unset)" } else { v },
                         mode.as_str()
@@ -281,9 +281,16 @@ pub fn checks(cfg: &ProjectConfig, snap: &Result<Snapshot, String>, probe: &Prob
                 .into_iter()
                 .filter(|l| !labels.iter().any(|x| x == l))
                 .collect();
+            // a declared track's label is the file's own, not an unknown one
+            let tracks = super::fleet::queues(&cfg.raw);
+            let track_label = |q: &String| format!("spec-wave:{q}");
             let unknown: Vec<&String> = labels
                 .iter()
-                .filter(|l| l.starts_with("spec-wave:") && !contract::known_label(l))
+                .filter(|l| {
+                    l.starts_with("spec-wave:")
+                        && !contract::known_label(l)
+                        && !tracks.iter().any(|q| &track_label(q) == *l)
+                })
                 .collect();
             if missing.is_empty() {
                 out.push(check(
@@ -296,7 +303,7 @@ pub fn checks(cfg: &ProjectConfig, snap: &Result<Snapshot, String>, probe: &Prob
                     Status::Warn,
                     "labels",
                     format!(
-                        "missing: {}; `spec-wave update` creates them",
+                        "missing: {}; `agent-mux project update --yes` creates them",
                         missing.join(", ")
                     ),
                 ));
@@ -314,6 +321,31 @@ pub fn checks(cfg: &ProjectConfig, snap: &Result<Snapshot, String>, probe: &Prob
                             .join(", ")
                     ),
                 ));
+            }
+            // the fleet's tracks (`devAgent.queues`): a track whose label
+            // is not on the hub can never get an item (spec §43.8)
+            if !tracks.is_empty() {
+                let without: Vec<String> = tracks
+                    .iter()
+                    .filter(|q| !labels.contains(&track_label(q)))
+                    .map(|q| format!("{q} (`{}`)", track_label(q)))
+                    .collect();
+                if without.is_empty() {
+                    out.push(check(
+                        Status::Ok,
+                        "fleet tracks",
+                        format!("every declared track has its label: {}", tracks.join(", ")),
+                    ));
+                } else {
+                    out.push(check(
+                        Status::Warn,
+                        "fleet tracks",
+                        format!(
+                            "no label for: {}; nothing can be queued on them until `agent-mux project update --yes` creates it",
+                            without.join(", ")
+                        ),
+                    ));
+                }
             }
         }
         Some(Err(e)) => out.push(check(Status::Skip, "labels", first_line(e))),
@@ -448,6 +480,40 @@ mod tests {
         let c = checks(&cfg, &snap, &p);
         assert_eq!(status_of(&c, "execution mode")[0].status, Status::Fail);
         assert!(failed(&c));
+    }
+
+    #[test]
+    fn a_declared_track_without_its_label_is_a_warning() {
+        let mut cfg = fixture::cfg();
+        let snap = Ok(snapshot::build(&fixture::raw(), &cfg, 0));
+        // no track declared: the check is not there
+        assert!(status_of(&checks(&cfg, &snap, &probe_ok()), "fleet tracks").is_empty());
+        cfg.raw["devAgent"] =
+            serde_json::json!({ "queues": ["dev-agent", "dev-agent-b", "night"] });
+        let mut p = probe_ok();
+        if let Some(Ok(labels)) = &mut p.labels {
+            labels.push("spec-wave:night".into());
+        }
+        let c = checks(&cfg, &snap, &p);
+        let tracks = status_of(&c, "fleet tracks");
+        assert_eq!(tracks[0].status, Status::Warn);
+        assert!(
+            tracks[0]
+                .detail
+                .contains("dev-agent-b (`spec-wave:dev-agent-b`)")
+        );
+        assert!(!tracks[0].detail.contains("night"));
+        // a track's label is not "unknown to this agent-mux"
+        assert!(
+            !status_of(&c, "labels")
+                .iter()
+                .any(|x| x.detail.contains("spec-wave:night"))
+        );
+        if let Some(Ok(labels)) = &mut p.labels {
+            labels.push("spec-wave:dev-agent-b".into());
+        }
+        let c = checks(&cfg, &snap, &p);
+        assert_eq!(status_of(&c, "fleet tracks")[0].status, Status::Ok);
     }
 
     #[test]

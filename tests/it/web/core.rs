@@ -105,10 +105,26 @@ fn the_trace_api_answers_the_service_envelope() {
     assert_eq!(env["data"]["sessions"].as_array().unwrap().len(), 1);
 
     // an empty body counts as no arguments
-    let res = ureq::post(format!("{base}/api/trace/get_health"))
-        .send_empty()
-        .unwrap();
-    assert_eq!(res.status().as_u16(), 200);
+    // (asked again on a 504, as `post` does: see its note)
+    let empty = || {
+        ureq::post(format!("{base}/api/trace/get_health"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send_empty()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let mut status = empty();
+    for _ in 0..4 {
+        if status != 504 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        status = empty();
+    }
+    assert_eq!(status, 200);
 
     // get_session and get_timeline
     let (status, env) = post(

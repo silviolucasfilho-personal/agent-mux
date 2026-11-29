@@ -4,10 +4,11 @@
 //!
 //! spec-wave commits them through GitHub's API. agent-mux writes them in
 //! the checkout, as it writes `.spec-wave.json`, and the operator commits
-//! them. **A file that is there is never replaced**: one that differs
-//! from the template is said and left, since bringing a workflow up to
-//! date is spec-wave's `update` (it compares byte for byte and opens a
-//! pull request).
+//! them. **A file that is there is not replaced** unless that is asked
+//! for: one that differs from the template is said and left, and
+//! `project files --update` or `project update` brings it up to date
+//! (spec §43.7), in the checkout as well. `tech_context.yml` is the
+//! team's and is never replaced.
 //!
 //! The templates are spec-wave-cli 1.7.6's, the version `project init`
 //! writes in the file, copied under `spec_wave_templates/`; their one
@@ -169,7 +170,7 @@ pub fn plan_lines(files: &[FilePlan]) -> Vec<String> {
             },
             match f.state {
                 State::Differs => format!(
-                    "{} (it is not the template of spec-wave {CLI_VERSION}: left as it is; spec-wave's `update` brings it up to date)",
+                    "{} (it is not the template of spec-wave {CLI_VERSION}: left as it is; --update replaces it)",
                     f.path
                 ),
                 State::Kept => format!("{} (yours: never replaced)", f.path),
@@ -183,25 +184,50 @@ pub fn plan_lines(files: &[FilePlan]) -> Vec<String> {
 /// Writes the files of the plan that are not there. A file that appeared
 /// since the plan is left: it is created only when absent.
 pub fn write(root: &Path, files: &[FilePlan]) -> Result<Vec<String>, String> {
+    write_with(root, files, false)
+}
+
+/// [`write`], and with `replace` a file that is not the template is
+/// brought up to date too (`project files --update`, `project update`):
+/// the workflows and the issue templates are spec-wave's, which is why
+/// its own `update` replaces them. A file the team edits
+/// ([`State::Kept`]) is never one of them. The file is read again first:
+/// one that changed since the plan is left as it is.
+pub fn write_with(root: &Path, files: &[FilePlan], replace: bool) -> Result<Vec<String>, String> {
     use std::io::Write as _;
     let mut written = Vec::new();
-    for f in files.iter().filter(|f| f.state == State::Write) {
+    for f in files {
         let at = root.join(&f.path);
-        if let Some(dir) = at.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&at)
-        {
-            Ok(mut file) => {
-                file.write_all(f.content.as_bytes())
-                    .map_err(|e| format!("{}: {e}", at.display()))?;
+        match f.state {
+            State::Write => {
+                if let Some(dir) = at.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                }
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&at)
+                {
+                    Ok(mut file) => {
+                        file.write_all(f.content.as_bytes())
+                            .map_err(|e| format!("{}: {e}", at.display()))?;
+                        written.push(f.path.clone());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("{}: {e}", at.display())),
+                }
+            }
+            State::Differs if replace => {
+                // only a regular file that still differs: never through
+                // a link, and never one that became the template
+                let regular = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file());
+                if !regular || std::fs::read_to_string(&at).is_ok_and(|have| have == f.content) {
+                    continue;
+                }
+                std::fs::write(&at, &f.content).map_err(|e| format!("{}: {e}", at.display()))?;
                 written.push(f.path.clone());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("{}: {e}", at.display())),
+            _ => {}
         }
     }
     Ok(written)
