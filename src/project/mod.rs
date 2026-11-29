@@ -16,12 +16,14 @@
 //! - [`doctor`], [`cli`]: `agent-mux project …`.
 
 pub mod actions;
+pub mod admin;
 pub mod apply;
 pub mod assist;
 pub mod audit;
 pub mod build;
 pub mod cli;
 pub mod config;
+pub mod config_file;
 pub mod container;
 pub mod contract;
 pub mod critique;

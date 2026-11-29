@@ -2405,3 +2405,187 @@ updating a workflow that differs (§42.13), a doctor check for the
 tracks' labels (§42.9), the image and the traces of a containerized
 cycle (§42.14), the history from before v32 (§42.11), and the YAML
 forms the audit does not read (§42.8).
+
+## 43. After the list: what §42 left, as built
+
+§42.15 named what was left. This section is how each was built, and
+the one rule it changed.
+
+**The rule that changed.** Until here a `.spec-wave.json` that exists
+was never changed by agent-mux, and five of spec-wave's commands ran
+spec-wave's own CLI for that reason (§42.13). The reason was the
+serialization, not the change: spec-wave's `update` compares the file
+byte for byte. §43.1 ports the serialization, so the five commands are
+native and the rule is now: **only `mode`, `repo`, `refresh` and
+`update` change a file that exists (and `uninstall` removes it), each
+on `--yes`, each writing it as spec-wave's CLI does.** Every other
+command still never touches it.
+
+### 43.1 Changing the file (`project::config_file`)
+
+The port of `lib/config-file.mjs`.
+
+- `J` is a JSON value whose objects keep the order of their keys
+  (serde_json's map sorts them in this crate). `parse` reads a file
+  into it; an object's keys that are array indexes go first, ascending,
+  as JavaScript orders them, and a key given twice keeps its first
+  place and its last value.
+- `J::set` is `{...o, key: value}`: in place when the key is there,
+  last when it is not.
+- `serialize` is `JSON.stringify(v, null, 2) + "\n"`. A test freezes
+  the text Node writes for a file with every shape (nested, empty
+  collections, escapes, `2.0`, `1e3`, `-0`, a number past 2^53).
+- `plan` reads the file and applies a change to a copy; `write` writes
+  it only when the text differs and the file is still the one the plan
+  read, beside the file and renamed over it.
+- **Different from spec-wave:** a number past 1e21 is not printed in
+  exponent form (the file holds none).
+
+### 43.2 `project mode` (`admin::mode_plan`, `mode_write`)
+
+The port of `commands/mode.mjs` and `lib/execution-mode.mjs`.
+
+- The variable is read into three states (`admin::Var`): a value, not
+  there, or could not be read. `should_write_variable` writes it
+  whenever it is not known to be right.
+- `describe_mode` is `describeModeState` in English, with the installed
+  workflows that lack the guard (`unguarded_workflows`). With no
+  argument the command prints it and exits 1 on a disagreement.
+- With a target, the plan sets `execution.mode` (a file already in the
+  mode is not rewritten for its formatting) and the variable:
+  `gh variable set SPEC_WAVE_EXECUTION -R <repo> --body local`, or
+  `gh variable delete`. A variable that cannot be written leaves the
+  file written, says what is left and exits 1.
+- **Different from spec-wave:** a target is a plan until `--yes`.
+
+### 43.3 `project repo` (`admin::link_repository`, `unlink_repository`)
+
+The port of `commands/repo.mjs` and `lib/repo-role.mjs`: the slug rule,
+the refusals (a code repository, the hub itself, a slug that names
+another repository, a repository linked under another slug), the
+entries left as the file has them. `link` first checks that gh's login
+reads the repository (`admin::reachable`), then writes the file and
+creates `repo:<slug>` on the hub when it is missing
+(`admin::ensure_label`). `unlink` touches no label.
+
+### 43.4 `project refresh` (`admin::plan_stage_sync`, `sync_stages`, `regenerate`)
+
+The port of `commands/refresh.mjs`.
+
+- `--stages`: `plan_stage_sync` is `planStageSync`, additive: every
+  option that is there travels **with its id**
+  (`stage_options_literal`), the missing canonical stages have none,
+  the columns outside the flow go last in gray. `sync_stages` sends
+  `updateProjectV2Field` and reads the board again; `check_sync` names
+  an option that is gone or that came back with another id, and the
+  command fails on either.
+- `--config`: `regenerate` is the object `refresh` builds: the version,
+  the board's title, url, id, number and `fields` (`fields_json`, every
+  single-select field in the board's order), the older loose
+  `etapaFieldId` and `stageOptions` dropped, `refreshedAt`. A test
+  freezes the text Node writes for spec-wave's own expression.
+- **Not run against GitHub:** the mutation with ids is spec-wave's
+  (`api/github-graphql.mjs`) and was run here over a stand-in only.
+
+### 43.5 `project update` (`admin::update_plan`, `update_write`)
+
+The port of `commands/update.mjs`, in agent-mux's shape.
+
+- The file: stale by its version or by the older format
+  (`config_stale`), regenerated as in §43.4; a code repository only has
+  its version set.
+- The files: `files::plan` over the checkout; an absent file is
+  written and one that is not the template replaced
+  (`files::write_with(…, replace = true)`).
+- The labels: `wanted_labels` is `allLabelsFor` (the flow's forty, one
+  per model alias, one per extra track); `diff_labels` is `diffLabels`
+  (missing, changed, and `spec-wave:*` orphans); `may_delete_orphan` is
+  `shouldDeleteOrphanLabel`: an orphan on an open issue, or one that
+  could not be counted, stays unless `--force-labels`.
+- **Different from spec-wave:** files change in the checkout and are
+  the operator's to commit (no commit on the default branch, no
+  `--branch` pull request); spec-wave's skill is not refreshed.
+
+### 43.6 `project uninstall` (`admin::uninstall_plan`, `uninstall_write`)
+
+The port of `commands/uninstall.mjs`: the flow's labels the repository
+has are deleted, the flow's files that are in the checkout removed
+(the plan says which were edited since), and the file removed. Never
+the board, never `tech_context.yml`, never a derived or a team label.
+**Different from spec-wave:** the files are removed in the checkout,
+not on GitHub.
+
+### 43.7 Updating a file that differs (`files::write_with`)
+
+`project files --update --yes` replaces a workflow or an issue
+template that is not this version's, after reading it again: a file
+that became the template, or that is not a regular file, is left.
+`tech_context.yml` (`State::Kept`) is never replaced.
+
+### 43.8 The doctor and the fleet's tracks
+
+`doctor::checks` adds `fleet tracks` when `devAgent.queues` declares
+any: a warning naming each track whose label `spec-wave:<queue>` is
+not on the hub. A declared track's label is no longer listed as
+unknown.
+
+### 43.9 The Actions engine: two more triggers, and the screens
+
+- `actions::trigger_of` answers `spec-wave:ready` for a validation and
+  `spec-wave:decompose-apply` for applying a draft. The second is an
+  approval: `cli::cmd_run` puts it only with `--apply`, and previews
+  the draft otherwise.
+- The screens follow a process they started: `ProjectView.started`
+  (`app::project::Started`, one per item, written by
+  `note_started` where `Op::RunStep` and `Op::Process` start), whose
+  output's last lines (`tail_of`, read at the proposals' pace) the
+  item's card shows under `started here`.
+- `project run --cached` decides the step on the last read; without it
+  a run still reads GitHub first.
+
+### 43.10 The audit's YAML
+
+`audit::unowned_decisions` reads `tech_context.yml` with a YAML parser
+(`serde_yaml`, `apply_merge`), so anchors, aliases, merge keys, block
+scalars and flow collections over several lines are read. A file that
+is not valid YAML as a whole falls back to the block reader of §42.8.
+
+### 43.11 Containers: an image, and the traces
+
+- `container::dockerfile` is an image with a Linux build of agent-mux
+  (a builder stage over a checkout of agent-mux), `git`, `gh` and
+  Claude Code. `agent-mux project qa-trail image [--tag T] [--source
+  DIR] [--no-harness] [--yes]` writes it with its ignore file under
+  the snapshot folder (`container::image_build`; nothing is written in
+  the checkout) and, on `--yes`, runs `docker build`.
+- `container::traced` wraps the target's script: the trace store is
+  kept on the container's own disk (SQLite's write-ahead log does not
+  work on every bind mount) and copied at exit to a folder of this
+  machine mounted at `/agent-mux-traces` (`container::Job.traces`).
+  The cycle prints the store of each target.
+- **Run for real** on 2026-11-28 (docker 29.7.2, arm64): the image
+  built, held agent-mux, git, gh and Claude Code, and a script that
+  exited 3 left its store (schema v32) on the host.
+- **Not built:** merging those stores into this machine's own.
+
+### 43.12 Tests
+
+- `tests/it/project_admin.rs` runs the five commands and `files
+  --update` as a process over a stand-in `gh` that keeps the variable,
+  the labels and the board in files; it asserts the exact writes, the
+  bytes of the file, and that nothing is written before `--yes`.
+- `tests/it/project_audit.rs` runs `project run --engine actions` as a
+  process (the label, the run followed, a failed run, no run) and the
+  `spec-wave:qa` label in local mode.
+- `tests/it/project_steps.rs` plans a Bug across two real checkouts.
+- `tests/it/web/support.rs`: `post` asks a query again on a 504, which
+  the service marks as one to retry; under the whole suite's load one
+  test timed out in every run.
+
+### 43.13 What is left
+
+The guide's §9 lists it: the pull-request mode and the skill refresh
+of spec-wave's `update`, files removed on GitHub by `uninstall`, one
+store for a container's traces, other harnesses in the image, a
+workflow run started elsewhere on the screens, and the Ready history
+from before v32.

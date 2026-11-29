@@ -306,6 +306,52 @@ fn set_item_tab(screen: &mut ItemScreen, to: usize) -> Option<Outcome> {
     }
 }
 
+/// A process the screen started on an item (`r`, `f`, `Q`, …): what it
+/// was, where its output goes and the end of that output, read on the
+/// tick. A step the repository's Action runs is followed the same way:
+/// its process prints the workflow run as it starts and ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    pub number: u64,
+    pub what: String,
+    pub log: PathBuf,
+    /// The last lines of the output, oldest first.
+    pub tail: Vec<String>,
+}
+
+/// How many lines of a process's output the card shows.
+pub const STARTED_TAIL: usize = 4;
+
+/// The last non-empty lines of a file, reading only its end.
+pub fn tail_of(path: &Path, lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let from = len.saturating_sub(8 * 1024);
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut all: Vec<&str> = text.lines().collect();
+    // the read may start in the middle of a line: that one is dropped
+    if from > 0 && !all.is_empty() {
+        all.remove(0);
+    }
+    let kept: Vec<String> = all
+        .into_iter()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    kept[kept.len().saturating_sub(lines)..].to_vec()
+}
+
 #[derive(Debug)]
 pub struct ProjectView {
     /// The folder the screen was opened on.
@@ -346,6 +392,9 @@ pub struct ProjectView {
     /// The proposals waiting for the open item, read from `scratch`.
     pub proposals: Vec<crate::project::assist::Proposal>,
     proposals_at: Option<Instant>,
+    /// The processes this screen started on an item, each followed
+    /// through the end of its output (spec §43.9).
+    pub started: Vec<Started>,
     dispatches_at: Option<Instant>,
     pub checks: Option<Vec<Check>>,
     /// The read tabs of the milestones looked at since the last sync.
@@ -432,6 +481,7 @@ impl ProjectView {
             dispatches: Vec::new(),
             proposals: Vec::new(),
             proposals_at: None,
+            started: Vec::new(),
             dispatches_at: None,
             checks: None,
             milestone_reads: Vec::new(),
@@ -669,6 +719,33 @@ impl ProjectView {
         self.reload_proposals(true);
     }
 
+    /// Remembers a process started on an item: one per item, the last
+    /// eight.
+    pub fn note_started(&mut self, number: u64, what: &str, log: &Path) {
+        if number == 0 {
+            return;
+        }
+        self.started.retain(|x| x.number != number);
+        self.started.push(Started {
+            number,
+            what: what.to_string(),
+            log: log.to_path_buf(),
+            tail: Vec::new(),
+        });
+        let over = self.started.len().saturating_sub(8);
+        self.started.drain(..over);
+    }
+
+    /// Reads the end of the output of the open item's process.
+    fn reload_started(&mut self) {
+        let Some(number) = self.item.as_ref().map(|i| i.number) else {
+            return;
+        };
+        if let Some(x) = self.started.iter_mut().find(|x| x.number == number) {
+            x.tail = tail_of(&x.log, STARTED_TAIL);
+        }
+    }
+
     /// Reads the proposals waiting for the open item, at most every two
     /// seconds unless `now` is asked for: a step that finished elsewhere
     /// shows up without a reload.
@@ -681,6 +758,7 @@ impl ProjectView {
             return;
         }
         self.proposals_at = Some(Instant::now());
+        self.reload_started();
         self.proposals = match &self.item {
             Some(screen) => {
                 crate::project::assist::waiting(&self.scratch, &self.hub(), screen.number)
@@ -4408,7 +4486,11 @@ impl App {
                 args.push("--apply".to_string());
             }
             let name = format!("project-run-{number}-{}", crate::project::now_ns());
-            self.notice = Some(match self.start_project_process(&name, &args) {
+            let started = self.start_project_process(&name, &args);
+            if let (Ok(log), Mode::Project(view)) = (&started, &mut self.mode) {
+                view.note_started(*number, "the next step", log);
+            }
+            self.notice = Some(match started {
                 Ok(log) => Notice::info(format!(
                     "started the next step of #{number}; its output is in {}. [Ctrl+R] reads the result",
                     log.display()
@@ -4422,7 +4504,11 @@ impl App {
             args.push("--dir".to_string());
             args.push(cfg.root().to_string_lossy().into_owned());
             let name = format!("project-{}-{number}-{}", args[0], crate::project::now_ns());
-            self.notice = Some(match self.start_project_process(&name, &args) {
+            let started = self.start_project_process(&name, &args);
+            if let (Ok(log), Mode::Project(view)) = (&started, &mut self.mode) {
+                view.note_started(*number, what, log);
+            }
+            self.notice = Some(match started {
                 Ok(log) => Notice::info(format!(
                     "started {what}{}; its output is in {}. [Ctrl+R] reads the result",
                     if *number == 0 {

@@ -2,7 +2,7 @@
 
 A **Project** is a repository configured with spec-wave, opened in agent-mux: its epics, features, stories, tasks and bugs, read from its GitHub issues and its Projects v2 board, each with its stage, its documents, its pull requests and its next step.
 
-Four things are built: reading a Project, the first changes to it (create an item, move a card, repair a stage, triage a Bug, bring the board up to its pull requests), running its document steps (spec, plan, bug document, their critique and validation, and the decomposition into Stories and Tasks), and building one Story or fixing one Bug into a draft pull request. Every change is one you ask for and confirm. agent-mux never changes a `.spec-wave.json` (it writes one only when `project init` sets a repository up) and never merges. A Feature built as a stack, QA and the dev-agent fleet are the later phases of the design: `docs/superpowers/specs/2026-11-18-issue-based-project-management-design.md`.
+Four things are built: reading a Project, the first changes to it (create an item, move a card, repair a stage, triage a Bug, bring the board up to its pull requests), running its document steps (spec, plan, bug document, their critique and validation, and the decomposition into Stories and Tasks), and building one Story or fixing one Bug into a draft pull request. Every change is one you ask for and confirm. agent-mux changes a `.spec-wave.json` that exists only through `mode`, `repo`, `refresh` and `update`, each on `--yes` and in spec-wave's own serialization (`project init` writes a new one), and never merges. A Feature built as a stack, QA and the dev-agent fleet are the later phases of the design: `docs/superpowers/specs/2026-11-18-issue-based-project-management-design.md`.
 
 ## 1. What you need
 
@@ -37,17 +37,43 @@ The repository is the folder's `origin`; `--repo owner/repo` names it where ther
 
 What it never does:
 
-- **Change the file.** A folder that has `.spec-wave.json` is refused before anything is read. The file is written last, so a run that stops leaves none.
+- **Change the file.** A folder that has `.spec-wave.json` is refused before anything is read (changing one is `mode`, `repo`, `refresh` and `update`, below). The file is written last, so a run that stops leaves none.
 - **Change what exists on GitHub.** A label that is there keeps its colour and description. A board field that is there keeps its options; when an adopted board's `Etapa` lacks a stage, the plan says so and you add it on GitHub.
 - **Create a second board.** When the owner already has a board with the title, the command stops and names it: `--board N` adopts it and adds only the fields it lacks. That is also how a run that stopped after creating the board is finished (the error names the number).
 - **Install workflows unasked.** With no `--workflows` no GitHub Action is written, since agent-mux runs the steps: the result is what `spec-wave init --skip-files` makes, plus the scaffold.
-- **Replace a file.** A file of the set that is there is left as it is. `project files` says `there` when it is the template, `differs` when it is not, and `kept` for your `tech_context.yml`; bringing a workflow up to date is spec-wave's `update`.
+- **Replace a file unasked.** A file of the set that is there is left as it is. `project files` says `there` when it is the template, `differs` when it is not, and `kept` for your `tech_context.yml`. `project files --workflows --update --yes` (or `project update --yes`) replaces a workflow or an issue template that differs, since those are spec-wave's; `tech_context.yml` is yours and is never replaced.
 
 `--skip-project` writes a file that names no board, and `--skip-labels` creates none. `--provider` and `--model` fill the file's `ai` block, which only spec-wave's Actions read.
 
-`--role code --hub owner/repo` sets up a code repository of a hub: only the file is written, and the command prints the entry to add to the hub's `repositories`. The hub's file exists, so agent-mux does not edit it: `agent-mux project repo link <slug> <owner/repo>`, run in the hub, has spec-wave's CLI do it.
+`--role code --hub owner/repo` sets up a code repository of a hub: only the file is written, and the command prints the entry to add to the hub's `repositories`. `agent-mux project repo link <slug> <owner/repo> --yes`, run in the hub, adds that entry.
 
-**spec-wave's own commands.** `update`, `refresh`, `mode`, `uninstall` and `repo` change things agent-mux never changes itself: a `.spec-wave.json` that exists (spec-wave writes it byte for byte), the installed workflows, the board's options, the repository variable that arms the Actions. agent-mux does not copy them. `agent-mux project update` (and the other four, and `agent-mux project spec-wave <any command>`) finds spec-wave's CLI, prints the command, and runs it in the folder of the file with your terminal: `spec-wave` when it is on `PATH`, else `npx --yes @spec-wave/cli@<the version in the file>`, which downloads the package from npm. Its prompts and its exit code are its own.
+### Keeping the installation
+
+Five commands look after what `init` set up. Each prints what would change and writes only with `--yes`.
+
+| Command | What it does |
+|---|---|
+| `agent-mux project mode` | Says where the document steps run: what the file says, what the repository variable `SPEC_WAVE_EXECUTION` says, and whether they agree. Exits 1 when they do not |
+| `agent-mux project mode local --yes` (or `actions`) | Writes both: `execution.mode` in the file and the variable (`local` sets it, `actions` removes it) |
+| `agent-mux project repo list` | The code repositories linked to the hub |
+| `agent-mux project repo link <slug> <owner/repo> --yes` | Adds the entry to `repositories[]` and creates the label `repo:<slug>` on the hub when it is missing |
+| `agent-mux project repo unlink <slug> --yes` | Removes the entry. Labels already on issues stay |
+| `agent-mux project refresh --stages --yes` | Adds the canonical stages the board's `Etapa` field lacks. Nothing is removed |
+| `agent-mux project refresh --config --yes` | Brings the file up to the board: its title, url, number and the ids of every field's options |
+| `agent-mux project update --yes` | Brings the installation up to this version: the file, the workflows and issue templates in the checkout, and the labels |
+| `agent-mux project uninstall --yes` | Removes the flow's labels, its files in the checkout and the file. Never the board |
+
+What to know about them:
+
+- **They are the only commands that change a `.spec-wave.json` that exists.** One key is set and the rest of the file stays as it was, your own keys included, in the order they had. The text is written the way spec-wave's CLI writes it, so either tool can change the file after the other. A file that changed between the plan and the write is left alone.
+- **Files change in the checkout.** A workflow written, replaced or removed is yours to commit. Nothing is pushed. spec-wave's own `update` commits to the default branch or opens a pull request; agent-mux does neither.
+- **`mode` needs admin for the variable.** When the variable cannot be written, the file is still written, the command says what is left to do and exits 1. It never reports a half-done switch as done.
+- **`refresh --stages` keeps every option's id.** GitHub ties an item to an option by its id, so an option sent without it would be made again and every item on it would lose its stage. The command reads the board again afterwards and fails loudly if an id changed.
+- **`update` keeps a discontinued label that is on an open issue**, and one whose use could not be counted. `--force-labels` removes them all the same. Labels the file derives (one per model alias of `ai.modelAliases`, one per track of `devAgent.queues`) are created, never removed.
+- **`uninstall` deletes labels from every issue that has them.** That cannot be undone. `--skip-labels`, `--skip-files` and `--keep-config` leave each part.
+- `update` has `--skip-config`, `--skip-files` and `--skip-labels`.
+
+Not ported from spec-wave's `update`: its pull-request mode (`--branch`) and the refresh of spec-wave's own skill in each harness. `agent-mux project spec-wave <any command>` runs spec-wave's own CLI for those, in the folder of the file: `spec-wave` when it is on `PATH`, else `npx --yes @spec-wave/cli@<the version in the file>`, which downloads the package from npm.
 
 A personal account is allowed with a warning: spec-wave's own CLI refuses one, because its GitHub App reaches only an organization's Projects. After the run, group the board's view by `Etapa` on GitHub, commit the file and run `agent-mux project doctor`.
 
@@ -398,11 +424,11 @@ agent-mux project qa-trail run <milestone> --image ghcr.io/acme/qa:1.4
 
 Each target then gets one `docker run --rm` and one network of its own. The hub's checkout is mounted read-only at `/repo` and cloned inside, the real remote is put back so a push reaches GitHub, `qa.setup` of `.spec-wave.json` runs, then the target. What comes back is the 🧪 report on the issue, as always.
 
-- **The image is yours.** It must hold what runs inside: by default `agent-mux project qa <n>`, so a Linux build of agent-mux, a harness and `gh`. `--container-command "…"` names another command; the issue number and `--only` follow it.
+- **The image** must hold what runs inside: by default `agent-mux project qa <n>`, so a Linux build of agent-mux, a harness and `gh`. `agent-mux project qa-trail image --yes` builds one (`agent-mux-qa:local`, or `--tag T`) with agent-mux, git, gh and Claude Code. It compiles agent-mux for Linux, so it runs in a checkout of agent-mux (or `--source DIR`) and takes several minutes the first time; without `--yes` it prints the Dockerfile's path and the build command. A team with an environment of its own builds its image `FROM` that one. `--container-command "…"` names another command; the issue number and `--only` follow it.
 - **Credentials** travel in the environment, never on a command line: `gh`'s own token as `GITHUB_TOKEN` and `GH_TOKEN`, and each variable of `qa.lead.container.env`, with its value or, when it has none, this machine's. One with no value anywhere fails the preflight.
 - **The preflight** checks the container side in place of the harness here: that docker answers, that the image is here or can be pulled, and the credentials.
 - A target past `qa.lead.featureTimeoutMin` has its container removed. A cycle you interrupt may leave a network behind; the next container cycle removes the ones nothing uses.
-- The sessions of a containerized target are recorded in the container's own trace store, not in yours: they are not in the item's Trace tab.
+- **The sessions' traces** of a containerized target are kept in a trace store of that target, copied to this machine when it ends, also when it fails. The cycle prints where: `AGENT_MUX_TRACE_DB=<that file> agent-mux trace sessions` reads it. They are not merged into your own store, so they are not in the item's Trace tab.
 
 ### Before a milestone's documents
 
@@ -438,7 +464,7 @@ A dependency is read three ways: `#N`, the Feature's slug, and its title. One on
 
 `--critique` adds one read-only session (the `project-critique` flow with `kind = conjunto`, on `--critic H`) that reads every spec against the others, for what no grep finds: the same rule told two ways, a dependency whose two ends disagree, two specs describing the same thing. It needs at least two specs. A grave finding is material. The findings are printed as a comment ready for the issues of both ends; agent-mux posts nothing. A critique that fails fails the command, so an `ok` never covers only the cheap half. `--dry-run` says what the critique would read and starts no session.
 
-Not done: the `decisoes_de_modelagem` check of `tech_context.yml` (a resource declared with no owner).
+The audit also lists the entries of `decisoes_de_modelagem` in the hub's `tech_context.yml` that declare no `criada_por`, or declare `SEM DONO`: a warning each. The file is read as YAML (anchors, merge keys and values over several lines included); when it is not valid YAML as a whole, the section is still read as a plain block.
 
 ### A milestone on the screen
 
@@ -579,11 +605,13 @@ By default agent-mux's own flows run every step. A team whose spec-wave workflow
 engine = "actions"        # "own" is the default
 ```
 
-or `--engine actions` on one `agent-mux project run`. Then a document step (a spec, a plan, a bug document, a decomposition draft, a QA plan, and the audit of a plan, a draft, a bug document or a QA plan) is started by **applying its trigger label** to the issue, as a person would on GitHub's site. agent-mux runs no session and publishes nothing for it: it follows the workflow run the label started, for up to 30 minutes (`--wait SECONDS`), and says how it ended. `--no-wait` only applies the label, and `--dry-run` only names it.
+or `--engine actions` on one `agent-mux project run`. Then a document step (a spec, a plan, a bug document, a decomposition draft, a QA plan, the audit of a plan, a draft, a bug document or a QA plan, the validation, and applying a reviewed draft) is started by **applying its trigger label** to the issue, as a person would on GitHub's site. agent-mux runs no session and publishes nothing for it: it follows the workflow run the label started, for up to 30 minutes (`--wait SECONDS`), and says how it ended. `--no-wait` only applies the label, and `--dry-run` only names it.
 
 - It needs `execution.mode` to be `actions` in `.spec-wave.json`: in local mode nothing answers a label, and the step is refused.
 - When no run starts within 90 seconds, or every run that starts is skipped, the workflows are not installed or do not listen for that label. The label is then still on the issue: remove it and run the step with `--engine own`.
-- A build, a fix, `fix-pr`, a merge, QA, a validation and the audit of a spec have no Action of their own and are agent-mux's in either setting.
+- Applying a draft is your approval, so its label (`spec-wave:decompose-apply`) is put only with `--apply`; without it the draft is previewed, as always.
+- On the screens, the item's card follows the process started there: under `started here` it shows the last lines of its output, so a step the Action runs shows its workflow run starting and ending.
+- A build, a fix, `fix-pr`, a merge, QA and the audit of a spec have no Action of their own and are agent-mux's in either setting.
 
 ## 5. The next step
 
@@ -612,8 +640,15 @@ Past Ready the line comes from the board: how many children are done, which pull
 ## 6. Commands
 
 ```
-agent-mux project init [--repo o/r] [--title T] [--board N] [--skip-project] [--skip-labels] [--provider P] [--model M] [--yes]
-agent-mux project init --role code --hub o/r [--repo o/r] [--yes]
+agent-mux project init [--repo o/r] [--title T] [--board N] [--skip-project] [--skip-labels] [--provider P] [--model M] [--workflows] [--yes]
+agent-mux project init --role code --hub o/r [--repo o/r] [--workflows] [--yes]
+agent-mux project files [--workflows] [--no-tech-context] [--update] [--yes]
+agent-mux project mode [actions|local] [--yes]
+agent-mux project repo list [--json] | link <slug> <owner/repo> [--yes] | unlink <slug> [--yes]
+agent-mux project refresh --config|--stages [--yes]
+agent-mux project update [--skip-config] [--skip-files] [--skip-labels] [--force-labels] [--yes]
+agent-mux project uninstall [--skip-labels] [--skip-files] [--keep-config] [--yes]
+agent-mux project spec-wave <command> […]
 agent-mux project doctor [--json]
 agent-mux project sync
 agent-mux project ls [--type T] [--stage S] [--milestone M] [--all] [--json]
@@ -641,7 +676,8 @@ agent-mux project fleet status [--json]
 agent-mux project fleet run [--once] [--dispatch <n>] [--max-runs N] [--max-failures N] [--poll SECONDS] [--label] [--delivery pr-stack|agent]
 agent-mux project qa <n> [--only a,b] [--severity P] [--harness H] [--dry-run]
 agent-mux project qa-trail plan <milestone> [--harness H] [--critic H] [--dry-run]
-agent-mux project qa-trail run <milestone> [--only f1,f2] [--max-cycles N] [--parallel N] [--harness H] [--dry-run]
+agent-mux project qa-trail run <milestone> [--only f1,f2] [--max-cycles N] [--parallel N] [--harness H] [--dry-run] [--container] [--image I]
+agent-mux project qa-trail image [--tag T] [--source DIR] [--no-harness] [--yes]
 agent-mux project qa-trail report <milestone> [--cycle N] [--json]
 agent-mux project preflight --milestone <M> [--harness H] [--json] [--generate [--dry-run]]
 agent-mux project audit --milestone <M> [--critique] [--critic H] [--json] [--dry-run]
@@ -652,11 +688,11 @@ agent-mux project run <n> [--step …] [--harness H] [--critic H] [--dry-run] [-
 agent-mux project run <feature> --step qa-plan [--harness H] [--critic H] [--dry-run]
 ```
 
-The first block reads. The second writes to GitHub at once, with no confirmation: typing the command is the confirmation. `advance` and `merge` alone print their plan and need `--yes`. `task start` refuses while another Task of the same Story is in progress.
+The first block is `init`, the installation's commands (each a plan until `--yes`) and the reads. The second writes to GitHub at once, with no confirmation: typing the command is the confirmation. `advance` and `merge` alone print their plan and need `--yes`. `task start` refuses while another Task of the same Story is in progress.
 
 Every command takes `--dir DIR`, `--refresh` and `--cached`. A stage is typed as on the board or shorter: `--stage "code review"`, `--stage ready`.
 
-`doctor` exits 1 when a line fails. Its marks: `✓` works, `!` works with something to know, `✗` must be fixed, `○` could not be checked. It reports, among others, issues that are not on the board, columns outside the flow, labels this version does not know, whether spec-wave's workflows are armed, and a disagreement between `execution.mode` in the file and the repository variable `SPEC_WAVE_EXECUTION`.
+`doctor` exits 1 when a line fails. Its marks: `✓` works, `!` works with something to know, `✗` must be fixed, `○` could not be checked. It reports, among others, issues that are not on the board, columns outside the flow, labels this version does not know, whether spec-wave's workflows are armed, a disagreement between `execution.mode` in the file and the repository variable `SPEC_WAVE_EXECUTION`, and a track of `devAgent.queues` whose label is not on the hub (nothing can be queued on it until `project update --yes` creates the label).
 
 ## 7. The cache
 
@@ -684,10 +720,11 @@ A read that fails never becomes a fact. A document whose listing failed is `unkn
 
 ## 9. Not built yet
 
-- In an Actions-engine step: following the workflow run on the screens (the process `r` starts prints it), and the `spec-wave:decompose-apply` and `spec-wave:ready` triggers.
-- A native port of spec-wave's `update`, `refresh`, `mode`, `uninstall` and `repo`: agent-mux runs spec-wave's own CLI for them, since they change files and settings it never changes itself.
-- Bringing an installed workflow that differs from the template up to date (`project files` says `differs` and leaves it).
-- In the fleet: a `project doctor` check that each declared track's label exists.
-- In a containerized QA cycle: the image itself (yours to build), and the sessions' traces on this machine.
-- For the time waited in Ready: anything from before agent-mux kept its own record of where it saw each item.
-- In the milestone's audit: forms of `decisoes_de_modelagem` that are not a plain YAML block (anchors, multi-line values).
+- From spec-wave's `update`: the pull-request mode (`--branch`) and the refresh of spec-wave's own skill. `agent-mux project spec-wave update` runs them.
+- `uninstall` removes the flow's files from the checkout, for you to commit; it does not delete them on GitHub as spec-wave's does.
+- The traces of a containerized QA target are a store per target on this machine, not merged into your own store.
+- `qa-trail image` installs one harness, Claude Code. Another harness goes in an image built `FROM` it.
+- With the Actions engine, the card follows a process started on that screen. A run started elsewhere (a label put on GitHub's site) is not shown.
+- For the time waited in Ready: anything from before agent-mux kept its own record of where it saw each item. GitHub keeps no history of the board's field, so this cannot be recovered.
+
+Not tried against GitHub itself: `refresh --stages` (the mutation that rewrites the options with their ids is spec-wave's, and was run here only over a stand-in), the variable and label writes of `mode`, `update` and `uninstall`, and the Actions engine. The image was built and run for real.

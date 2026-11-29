@@ -580,17 +580,51 @@ fn yaml_pair(line: &str) -> Option<(String, String)> {
     (!key.is_empty() && !key.contains(' ')).then(|| (key, yaml_scalar(v)))
 }
 
-/// spec-wave's `unownedDecisions`: the entries of `decisoes_de_modelagem`
-/// that declare no `criada_por:`, or declare `SEM DONO`. The section is
-/// optional, and a file without it has nothing to report.
-///
-/// The file is YAML and agent-mux has no YAML reader, so this reads the
-/// two shapes spec-wave accepts as they are written in a block: a list of
-/// maps (`- recurso: …` with its keys under it, or `- {recurso: …}` on
-/// one line) and a map of maps (`<name>:` with its keys under it). An
-/// entry that is not a map is skipped, as there. Anything else in the
-/// file is not looked at.
-pub fn unowned_decisions(yaml: &str) -> Vec<Unowned> {
+/// An entry of the section: the map's own key (a map of maps) and its
+/// pairs; `None` pairs is an entry that is not a map.
+type Entries = Vec<(Option<String>, Option<Vec<(String, String)>>)>;
+
+/// The section read as YAML (spec §43.10): anchors, aliases, merge keys
+/// (`<<: *base`), block scalars and flow collections over several lines
+/// are the parser's. `None` when the file is not valid YAML, and the
+/// block reader below takes over.
+fn yaml_entries(yaml: &str) -> Option<Entries> {
+    use serde_yaml::Value;
+    let mut doc: Value = serde_yaml::from_str(yaml).ok()?;
+    doc.apply_merge().ok()?;
+    let scalar = |v: &Value| -> Option<String> {
+        match v {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Null => Some(String::new()),
+            _ => None,
+        }
+    };
+    let pairs = |v: &Value| -> Option<Vec<(String, String)>> {
+        let map = v.as_mapping()?;
+        Some(
+            map.iter()
+                .filter_map(|(k, v)| Some((scalar(k)?, scalar(v).unwrap_or_default())))
+                .collect(),
+        )
+    };
+    let section = match doc.as_mapping() {
+        Some(root) => root.get("decisoes_de_modelagem"),
+        None => None,
+    };
+    Some(match section {
+        Some(Value::Sequence(list)) => list.iter().map(|e| (None, pairs(e))).collect(),
+        Some(Value::Mapping(map)) => map.iter().map(|(k, v)| (scalar(k), pairs(v))).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// The section read as a plain block, for a file that is not valid YAML
+/// as a whole: a list of maps (`- recurso: …` with its keys under it, or
+/// `- {recurso: …}` on one line) and a map of maps (`<name>:` with its
+/// keys under it). Anything else in the file is not looked at.
+fn block_entries(yaml: &str) -> Entries {
     let mut lines = yaml.lines();
     // the section: a key at the left edge
     if !lines.by_ref().any(|l| {
@@ -611,8 +645,7 @@ pub fn unowned_decisions(yaml: &str) -> Vec<Unowned> {
     };
     // each entry: the map's own key (a map of maps), and its pairs;
     // `None` pairs is an entry that is not a map
-    type Pairs = Vec<(String, String)>;
-    let mut entries: Vec<(Option<String>, Option<Pairs>)> = Vec::new();
+    let mut entries: Entries = Vec::new();
     for line in block {
         let t = line.trim_start();
         if indent(line) == edge {
@@ -638,6 +671,15 @@ pub fn unowned_decisions(yaml: &str) -> Vec<Unowned> {
             *pairs = Some(vec![pair]);
         }
     }
+    entries
+}
+
+/// spec-wave's `unownedDecisions`: the entries of `decisoes_de_modelagem`
+/// that declare no `criada_por:`, or declare `SEM DONO`. The section is
+/// optional, and a file without it has nothing to report. An entry that
+/// is not a map is skipped, as there.
+pub fn unowned_decisions(yaml: &str) -> Vec<Unowned> {
+    let entries = yaml_entries(yaml).unwrap_or_else(|| block_entries(yaml));
     let norm = |s: &str| -> String {
         s.chars()
             .map(critique::fold)
@@ -1770,6 +1812,61 @@ mod tests {
         assert!(lines[1].starts_with("Set critique of "), "{lines:?}");
         assert!(lines[1].contains("3 spec(s) · 1 finding(s) · sonnet (nothing was posted)"));
         assert_eq!(lines.last().unwrap(), "  - **#1 × #2** — o teto");
+    }
+
+    #[test]
+    fn the_modelling_decisions_are_read_as_yaml_and_as_a_block_when_the_file_is_not() {
+        let names = |yaml: &str| -> Vec<String> {
+            unowned_decisions(yaml)
+                .into_iter()
+                .map(|u| format!("{}:{}", u.recurso, u.motivo))
+                .collect()
+        };
+        // anchors, a merge key, a block scalar, a flow map over two lines
+        let yaml = "base: &base
+  criada_por: \"#12\"
+  tipo: tabela
+decisoes_de_modelagem:
+  - recurso: pedidos
+    <<: *base
+  - recurso: clientes
+    descricao: |
+      criada_por: not a key, this is text
+      over two lines
+  - {recurso: itens,
+     criada_por: SEM DONO}
+  - recurso: >-
+      nome
+      dobrado
+    criada_por: *owner_missing_is_text
+";
+        // the alias above names no anchor: the file is not valid YAML, and
+        // the block reader answers what it can
+        assert!(yaml_entries(yaml).is_none());
+        let valid = yaml.replace("*owner_missing_is_text", "\"#9\"");
+        assert_eq!(
+            names(&valid),
+            ["clientes:sem-campo", "itens:sem-dono"],
+            "pedidos has its owner through the merge key"
+        );
+        assert_eq!(yaml_entries(&valid).unwrap().len(), 4);
+        // a map of maps, its entries sharing an anchor
+        let map = "decisoes_de_modelagem:
+  pedidos: &p
+    criada_por: 7
+  itens:
+    <<: *p
+  soltos:
+    tipo: tabela
+";
+        assert_eq!(names(map), ["soltos:sem-campo"]);
+        // a file broken elsewhere still has its section read
+        let broken = "stack: [node\ndecisoes_de_modelagem:\n  - recurso: x\n";
+        assert!(yaml_entries(broken).is_none());
+        assert_eq!(names(broken), ["x:sem-campo"]);
+        // not a mapping at the root, or a section that is a scalar
+        assert!(names("- a\n- b\n").is_empty());
+        assert!(names("decisoes_de_modelagem: 3\n").is_empty());
     }
 
     #[test]

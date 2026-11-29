@@ -802,6 +802,22 @@ fn draw_item_screen(f: &mut Frame, area: Rect, v: &ProjectView) {
         0 => {
             let mut lines: Vec<Line> = cli::card_lines(it, s).into_iter().map(styled).collect();
             lines.extend(sessions_line(v, it.number));
+            // the process this screen started on the item, by the end of
+            // its output: a step the repository's Action runs shows its
+            // workflow run here
+            if let Some(x) = v.started.iter().find(|x| x.number == it.number) {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    format!(" started here: {} · {}", x.what, x.log.display()),
+                    Style::default().fg(Color::Cyan),
+                ));
+                if x.tail.is_empty() {
+                    lines.push(Line::raw("   (no output yet)"));
+                }
+                for l in &x.tail {
+                    lines.push(Line::raw(format!("   {}", l.trim_start())));
+                }
+            }
             // what a refine or an estimate proposed, waiting for a yes
             for p in v.proposals.iter().filter(|p| p.number == it.number) {
                 let key = match p.kind {
@@ -1845,6 +1861,60 @@ mod tests {
         // a proposal of another item is not shown here
         v.proposals[0].number = 3;
         assert!(!screen_text(&v, 150, 40).contains("a proposal waits"));
+    }
+
+    #[test]
+    fn a_process_started_here_is_followed_on_the_items_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("project-run-2.log");
+        let mut v = view();
+        v.item = Some(crate::app::project::ItemScreen {
+            number: 2,
+            tab: 0,
+            cursor: 0,
+            scroll: 0,
+            back: vec![],
+        });
+        assert!(!screen_text(&v, 160, 40).contains("started here"));
+        v.note_started(2, "the next step", &log);
+        let text = screen_text(&v, 160, 40);
+        assert!(text.contains("started here: the next step"), "{text}");
+        assert!(text.contains("(no output yet)"), "{text}");
+        // the step is the repository's Action: its process prints the run
+        std::fs::write(
+            &log,
+            "#2 ver pedidos\n  write spec.md: `spec-wave:spec` is on #2\n\n  run started: generate-spec (https://github.com/acme/hub/actions/runs/91)\n  run ended success: generate-spec\n  done by the Action\n",
+        )
+        .unwrap();
+        v.reload_proposals(true);
+        let text = screen_text(&v, 160, 40);
+        assert!(!text.contains("(no output yet)"), "{text}");
+        assert!(
+            text.contains(
+                "run started: generate-spec (https://github.com/acme/hub/actions/runs/91)"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("done by the Action"), "{text}");
+        // the last four lines only, and only on the item it was started on
+        assert!(!text.contains("#2 ver pedidos\n"), "{text}");
+        assert_eq!(v.started[0].tail.len(), crate::app::project::STARTED_TAIL);
+        v.item.as_mut().unwrap().number = 3;
+        assert!(!screen_text(&v, 160, 40).contains("started here"));
+        // a second start on the item replaces the first; number 0 (a
+        // milestone's process) is not an item's
+        v.note_started(2, "fix-pr", &log);
+        v.note_started(0, "qa-trail", &log);
+        assert_eq!(v.started.len(), 1);
+        assert_eq!(v.started[0].what, "fix-pr");
+        // a long output is read from its end
+        let long: String = (0..3000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&log, long).unwrap();
+        assert_eq!(
+            crate::app::project::tail_of(&log, 2),
+            ["line 2998", "line 2999"]
+        );
+        assert!(crate::app::project::tail_of(&dir.path().join("none"), 2).is_empty());
     }
 
     #[test]

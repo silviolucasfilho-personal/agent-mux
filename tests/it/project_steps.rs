@@ -1054,3 +1054,161 @@ fn the_step_flows_are_built_in_and_valid() {
         );
     }
 }
+
+/// Spec §42.10, over real checkouts: a Bug with two `repo:<slug>` labels
+/// is planned one repository at a time, in the order of the labels, each
+/// in the checkout beside the hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bug_across_two_checkouts_is_planned_one_repository_at_a_time() {
+    use agent_mux::project::contract::{LABEL_BUG_APPROVED, LABEL_TRIAGED, STAGE_READY};
+    use agent_mux::project::{Pull, Snapshot, build::BuildKind};
+    let f = fixture();
+    std::fs::write(
+        f.hub.join(".spec-wave.json"),
+        r#"{"owner":"acme","repo":"hub","repositories":[{"slug":"api","owner":"acme","repo":"api"},{"slug":"web","owner":"acme","repo":"web"}]}"#,
+    )
+    .unwrap();
+    let cfg = agent_mux::project::config::load(&f.hub).unwrap();
+    // the two code repositories, each a checkout beside the hub whose
+    // remote's path names it, as its URL would
+    for name in ["api", "web"] {
+        let origin = f.root.join("acme").join(format!("{name}.git"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "--bare", "-q", "-b", "main", "."]);
+        git(&f.root, &["clone", "-q", origin.to_str().unwrap(), name]);
+        let dir = f.root.join(name);
+        for (k, v) in [("user.name", "t"), ("user.email", "t@example.com")] {
+            git(&dir, &["config", k, v]);
+        }
+        std::fs::write(dir.join("README.md"), name).unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "first"]);
+        git(&dir, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        git(&dir, &["remote", "set-head", "origin", "main"]);
+    }
+    let mut bug = feature();
+    bug.number = 7;
+    bug.title = "[BUG] PIX duplicado".into();
+    bug.item_type = Some(ItemType::Bug);
+    bug.labels = vec![
+        "[BUG]".into(),
+        LABEL_BUG_APPROVED.into(),
+        LABEL_TRIAGED.into(),
+        "repo:api".into(),
+        "repo:web".into(),
+    ];
+    bug.repos = vec!["api".into(), "web".into()];
+    bug.stage = Some(STAGE_READY.into());
+    bug.docs.clear();
+    bug.docs.insert(
+        "bug".to_string(),
+        Doc {
+            state: DocState::Base,
+            path: "docs/bugs/pix-duplicado/bug.md".into(),
+            pr: None,
+            branch: None,
+        },
+    );
+    let detail = Detail {
+        title: bug.title.clone(),
+        body: "O PIX é cobrado duas vezes".into(),
+        url: "https://github.com/acme/hub/issues/7".into(),
+        comments: vec![],
+    };
+    let ctx = Ctx {
+        tools: &f.tools,
+        cfg: &cfg,
+        hub_root: f.hub.clone(),
+        scratch: f.root.join("scratch"),
+    };
+    let plan = |item: &Item| {
+        let snap = Snapshot {
+            hub: "acme/hub".into(),
+            items: vec![item.clone()],
+            ..Default::default()
+        };
+        ctx.build_plan(item, &detail, &snap, false)
+    };
+
+    // 1. the first label's repository, in its own checkout
+    let Planned::Build(first) = plan(&bug).unwrap() else {
+        panic!("the Bug's step is not a build")
+    };
+    assert_eq!(first.kind, BuildKind::Bug);
+    assert_eq!(first.target.repo.slug(), "acme/api");
+    assert_eq!(first.target.dir, f.root.join("api"));
+    assert_eq!(first.branch, "fix/7-pix-duplicado");
+    let part = first.part.clone().unwrap();
+    assert_eq!((part.index, part.total), (1, 2));
+    assert_eq!(part.others, ["acme/web"]);
+    assert!(!part.last());
+    assert!(
+        first
+            .args
+            .to_string()
+            .contains("Este Bug toca 2 repositórios"),
+        "{}",
+        first.args
+    );
+
+    // 2. with its pull request in the first, the second is next and last
+    let pull = |repo: &str, number: u64| Pull {
+        repo: repo.into(),
+        number,
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        state: "OPEN".into(),
+        draft: true,
+        head: "fix/7-pix-duplicado".into(),
+        base: "main".into(),
+        review: String::new(),
+    };
+    bug.pulls = vec![pull("acme/api", 3)];
+    let Planned::Build(second) = plan(&bug).unwrap() else {
+        panic!("the Bug's step is not a build")
+    };
+    assert_eq!(second.target.repo.slug(), "acme/web");
+    assert_eq!(second.target.dir, f.root.join("web"));
+    let part = second.part.clone().unwrap();
+    assert_eq!((part.index, part.total), (2, 2));
+    assert_eq!(
+        part.delivered,
+        [("acme/api".to_string(), "fix/7-pix-duplicado".to_string())]
+    );
+    assert!(part.last());
+
+    // 3. a pull request in each: nothing is left to build
+    bug.pulls.push(pull("acme/web", 4));
+    match plan(&bug) {
+        Ok(Planned::Stopped(d)) => assert!(!d.runnable(), "{}", d.line()),
+        Ok(_) => panic!("a Bug with a pull request in each repository was planned again"),
+        Err(e) => assert!(
+            e.contains("has a pull request in each of its repositories"),
+            "{e}"
+        ),
+    }
+    // a checkout that is another repository is refused before anything runs
+    bug.pulls.clear();
+    git(
+        &f.root.join("api"),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            f.root.join("acme/web.git").to_str().unwrap(),
+        ],
+    );
+    let wrong = plan(&bug);
+    assert!(
+        wrong
+            .as_ref()
+            .is_err_and(|e| e.contains("is a checkout of acme/web, not of acme/api")),
+        "{:?}",
+        wrong.map(|_| ())
+    );
+    // planning wrote nothing to GitHub
+    let calls = std::fs::read_to_string(f.root.join("gh-calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("pr create") && !calls.contains("issue "),
+        "{calls}"
+    );
+}

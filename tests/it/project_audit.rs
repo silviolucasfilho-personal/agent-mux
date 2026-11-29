@@ -534,3 +534,234 @@ fn generate_runs_the_next_step_of_each_feature_whose_spec_is_missing() {
     assert!(out.contains("! #4: the step ended with"), "{out}");
     only_reads(&f);
 }
+
+/// A `gh` that also answers what a run by the repository's Action asks:
+/// the issue, the workflow runs (none until the label is applied, then
+/// the one in `runs-after.json`) and the label.
+fn gh_with_actions(f: &Fx, run_after: &str) {
+    std::fs::write(f.root.join("runs.json"), "[]").unwrap();
+    std::fs::write(f.root.join("runs-after.json"), run_after).unwrap();
+    script(
+        &f.root.join("bin/gh"),
+        &format!(
+            r#"#!/bin/sh
+d='{}'
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "$d/gh-calls"
+case "$*" in
+  "issue view "*) echo '{{"title":"[FEATURE] Cobrança Recorrente","body":"Cobrar todo mês","url":"https://github.com/acme/hub/issues/5","comments":[]}}' ;;
+  "run list "*) cat "$d/runs.json" ;;
+  "issue edit "*"--add-label "*) cp "$d/runs-after.json" "$d/runs.json" ;;
+  "api graphql "*) echo '{{"data":{{"repository":{{"i77":null}}}}}}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+            f.root.display()
+        ),
+    );
+}
+
+fn project_with(f: &Fx, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-mux"))
+        .arg("project")
+        .args(args)
+        .arg("--cached")
+        .arg("--dir")
+        .arg(&f.hub)
+        .env("HOME", f.root.join("home"))
+        .env("USERPROFILE", f.root.join("home"))
+        .env("PATH", path)
+        .env("AGENT_MUX_TRACE_DB", &f.db)
+        .env("AGENT_MUX_RUNTIME_DIR", f.root.join("runtime"))
+        .env("AGENT_MUX_LIBRARY_DIR", f.root.join("library"))
+        .env("AGENT_MUX_MEMORY_FEED", "off")
+        .envs(env.iter().copied())
+        .current_dir(&f.hub)
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+const PACE: [(&str, &str); 2] = [
+    ("AGENT_MUX_ACTIONS_APPEAR_MS", "3000"),
+    ("AGENT_MUX_ACTIONS_POLL_MS", "40"),
+];
+
+/// Spec §42.12 and §43.9, as a process: with the Actions engine a
+/// document step is the label and the workflow run it starts. No session
+/// runs and nothing is published from here.
+#[test]
+fn the_actions_engine_applies_the_trigger_and_follows_the_run() {
+    let f = fx("# Dependências\n- Nenhuma\n", "# Dependências\n- Nenhuma\n");
+    let passed = r#"[{"databaseId":91,"status":"completed","conclusion":"success","workflowName":"generate-spec","url":"https://github.com/acme/hub/actions/runs/91","event":"issues"},
+      {"databaseId":92,"status":"completed","conclusion":"skipped","workflowName":"critique","url":"https://github.com/acme/hub/actions/runs/92","event":"issues"}]"#;
+    gh_with_actions(&f, passed);
+
+    // a dry run says the label and applies nothing
+    let (code, out) = project_with(&f, &["run", "5", "--engine", "actions", "--dry-run"], &PACE);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("the label `spec-wave:spec` would be applied to #5"),
+        "{out}"
+    );
+    assert!(!calls(&f).iter().any(|c| c.starts_with("issue edit")));
+
+    let (code, out) = project_with(&f, &["run", "5", "--engine", "actions"], &PACE);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("`spec-wave:spec` is on #5"), "{out}");
+    assert!(
+        out.contains("run started: generate-spec (https://github.com/acme/hub/actions/runs/91)"),
+        "{out}"
+    );
+    assert!(out.contains("run ended success: generate-spec"), "{out}");
+    assert!(out.contains("done by the Action"), "{out}");
+    let made = calls(&f);
+    assert!(
+        made.contains(&"issue edit 5 -R acme/hub --add-label spec-wave:spec".to_string()),
+        "{made:?}"
+    );
+    // no session ran and nothing was published from this machine
+    assert!(!f.root.join("context.json").exists());
+    assert!(
+        !made
+            .iter()
+            .any(|c| c.starts_with("pr ") || c.starts_with("issue comment"))
+    );
+    assert_eq!(
+        git(
+            &f.hub,
+            &["ls-remote", "--heads", "origin", "spec-wave/5-spec"]
+        ),
+        ""
+    );
+
+    // a run that fails is the command's failure, with its address
+    let failed = r#"[{"databaseId":93,"status":"completed","conclusion":"failure","workflowName":"generate-spec","url":"https://github.com/acme/hub/actions/runs/93","event":"issues"}]"#;
+    gh_with_actions(&f, failed);
+    let (code, out) = project_with(&f, &["run", "5", "--engine", "actions"], &PACE);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("! the Action failed: https://github.com/acme/hub/actions/runs/93"),
+        "{out}"
+    );
+
+    // no workflow answers: said, with what to do about the label
+    gh_with_actions(&f, "[]");
+    let quick = [
+        ("AGENT_MUX_ACTIONS_APPEAR_MS", "200"),
+        ("AGENT_MUX_ACTIONS_POLL_MS", "40"),
+    ];
+    let (code, out) = project_with(&f, &["run", "5", "--engine", "actions"], &quick);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("! no workflow run started"), "{out}");
+
+    // a validation is `spec-wave:ready`, which `validate.yml` answers
+    let (code, out) = project_with(
+        &f,
+        &[
+            "run",
+            "1",
+            "--step",
+            "validate",
+            "--engine",
+            "actions",
+            "--dry-run",
+        ],
+        &PACE,
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("the label `spec-wave:ready` would be applied to #1"),
+        "{out}"
+    );
+}
+
+/// Spec §42.7, as a process: in local mode nothing else answers
+/// `spec-wave:qa`, so a run on the item does: it consumes the label and
+/// leaves spec-wave's comment when the plan cannot be made.
+#[test]
+fn in_local_mode_a_run_answers_the_qa_label_and_says_a_refusal_on_the_issue() {
+    let f = fx(CLOSED, CLOSED);
+    std::fs::write(
+        f.hub.join(".spec-wave.json"),
+        r#"{"owner":"acme","repo":"hub","execution":{"mode":"local"}}"#,
+    )
+    .unwrap();
+    let conn = agent_mux::project::cli::open_store(&f.db).unwrap();
+    let mut snap = agent_mux::project::store::load(&conn, "acme/hub")
+        .unwrap()
+        .unwrap();
+    snap.items
+        .iter_mut()
+        .find(|i| i.number == 5)
+        .unwrap()
+        .labels
+        .push("spec-wave:qa".into());
+    agent_mux::project::store::save(&conn, &snap).unwrap();
+    drop(conn);
+    script(
+        &f.root.join("bin/gh"),
+        &format!(
+            r#"#!/bin/sh
+d='{}'
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "$d/gh-calls"
+case "$*" in
+  "issue view "*) echo '{{"title":"[FEATURE] Cobrança Recorrente","body":"Cobrar todo mês","url":"https://github.com/acme/hub/issues/5","comments":[]}}' ;;
+  "issue edit "*|"issue comment "*) echo ok ;;
+  "api graphql "*) echo '{{"data":{{"repository":{{"i77":null}}}}}}' ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+            f.root.display()
+        ),
+    );
+
+    // a dry run: the label is read as the request, and nothing is written
+    let (code, out) = project_with(&f, &["run", "5", "--dry-run"], &[]);
+    assert!(
+        out.contains("`spec-wave:qa` is on the issue and the execution mode is local"),
+        "{out}"
+    );
+    assert_ne!(
+        code,
+        Some(0),
+        "a Feature with no Story has no plan to make: {out}"
+    );
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.starts_with("issue edit") || c.starts_with("issue comment")),
+        "{:?}",
+        calls(&f)
+    );
+
+    let (code, out) = project_with(&f, &["run", "5"], &[]);
+    assert_ne!(code, Some(0), "{out}");
+    assert!(
+        out.contains("the reason was left as a comment on #5"),
+        "{out}"
+    );
+    let made = calls(&f);
+    assert!(
+        made.contains(&"issue edit 5 -R acme/hub --remove-label spec-wave:qa".to_string()),
+        "{made:?}"
+    );
+    let comment = made
+        .iter()
+        .find(|c| c.starts_with("issue comment 5 "))
+        .unwrap_or_else(|| panic!("{made:?}"));
+    assert!(comment.contains("-R acme/hub"), "{comment}");
+    // no session ran: the refusal is decided before any
+    assert!(!f.root.join("context.json").exists());
+}
