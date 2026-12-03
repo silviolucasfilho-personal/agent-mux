@@ -95,6 +95,12 @@ pub struct Run {
     pub workflow: String,
     pub url: String,
     pub event: String,
+    /// What GitHub shows as the run's title: for a run an issue event
+    /// started, the issue's title (the flow's workflows set no
+    /// `run-name`).
+    pub title: String,
+    /// When it was created, as GitHub writes it.
+    pub created: String,
 }
 
 impl Run {
@@ -118,6 +124,8 @@ pub fn parse_runs(json: &str) -> Result<Vec<Run>, String> {
                 workflow: text(r, "workflowName"),
                 url: text(r, "url"),
                 event: text(r, "event"),
+                title: text(r, "displayTitle"),
+                created: text(r, "createdAt"),
             })
         })
         .collect())
@@ -137,7 +145,7 @@ pub fn runs(tools: &Tools, cfg: &ProjectConfig) -> Result<Vec<Run>, String> {
             "--limit",
             "30",
             "--json",
-            "databaseId,status,conclusion,workflowName,url,createdAt,event",
+            "databaseId,status,conclusion,workflowName,url,createdAt,event,displayTitle",
         ])
         .current_dir(cfg.root())
         .output()
@@ -149,6 +157,36 @@ pub fn runs(tools: &Tools, cfg: &ProjectConfig) -> Result<Vec<Run>, String> {
         ));
     }
     parse_runs(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// How many runs of an item its card shows.
+pub const CARD_RUNS: usize = 3;
+
+/// The runs an issue's events started, newest first as GitHub lists
+/// them, whoever put the label: the screen, another tool or a person on
+/// GitHub's site (spec §44.6). A run is tied to its issue by its title,
+/// the only thing `gh run list` says of the event; one that was skipped
+/// answered another label and is left out.
+pub fn runs_of(runs: &[Run], issue_title: &str) -> Vec<Run> {
+    let title = issue_title.trim();
+    if title.is_empty() {
+        return Vec::new();
+    }
+    runs.iter()
+        .filter(|r| r.title.trim() == title && r.conclusion != "skipped")
+        .take(CARD_RUNS)
+        .cloned()
+        .collect()
+}
+
+/// One run as a line of the card.
+pub fn run_line(r: &Run) -> String {
+    let state = if r.done() {
+        format!("ended {}", r.conclusion)
+    } else {
+        r.status.replace('_', " ")
+    };
+    format!("{} · {state} · {} · {}", r.workflow, r.created, r.url)
 }
 
 /// How the runs a label started ended.
@@ -268,6 +306,8 @@ mod tests {
             workflow: format!("wf-{id}"),
             url: format!("u{id}"),
             event: "issues".into(),
+            title: String::new(),
+            created: String::new(),
         }
     }
 
@@ -330,5 +370,41 @@ mod tests {
             verdict(&[run(3, "completed", "cancelled")]),
             Verdict::Failed(_)
         ));
+    }
+
+    #[test]
+    fn the_runs_of_an_issue_are_told_by_its_title() {
+        let mut a = run(3, "in_progress", "");
+        a.title = "[FEATURE] Pedidos".into();
+        a.workflow = "Generate Spec".into();
+        a.created = "2026-12-03T10:00:00Z".into();
+        a.url = "https://github.com/acme/hub/actions/runs/3".into();
+        let mut skipped = run(2, "completed", "skipped");
+        skipped.title = "[FEATURE] Pedidos".into();
+        let mut other = run(1, "completed", "success");
+        other.title = "[FEATURE] Outra".into();
+        let mut done = run(0, "completed", "failure");
+        done.title = " [FEATURE] Pedidos ".into();
+        done.workflow = "Critique Plan".into();
+        let all = vec![a.clone(), skipped, other, done.clone()];
+        assert_eq!(
+            runs_of(&all, "[FEATURE] Pedidos"),
+            vec![a.clone(), done.clone()]
+        );
+        assert!(runs_of(&all, "").is_empty());
+        assert_eq!(
+            run_line(&a),
+            "Generate Spec · in progress · 2026-12-03T10:00:00Z · https://github.com/acme/hub/actions/runs/3"
+        );
+        assert!(run_line(&done).starts_with("Critique Plan · ended failure · "));
+        // gh's answer carries the title
+        let parsed = parse_runs(
+            r#"[{"databaseId":9,"status":"queued","conclusion":"","workflowName":"W","url":"u","event":"issues","displayTitle":"T","createdAt":"c"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (parsed[0].title.as_str(), parsed[0].created.as_str()),
+            ("T", "c")
+        );
     }
 }

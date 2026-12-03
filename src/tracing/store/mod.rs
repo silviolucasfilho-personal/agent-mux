@@ -3,6 +3,7 @@
 //! One `Store` = one read-write connection, owned by the writer thread;
 //! readers use `open_ro`.
 
+pub mod merge;
 pub mod model;
 pub mod query;
 pub mod schema;

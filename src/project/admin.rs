@@ -27,15 +27,20 @@
 //! `gh label create|edit <name> -R <repo> --color C --description D`,
 //! `gh label delete <name> -R <repo> --yes`. The mutation
 //! `updateProjectV2Field` with option ids is spec-wave's
-//! (`api/github-graphql.mjs`, `updateStatusField`); it was not run
-//! against GitHub from here.
+//! (`api/github-graphql.mjs`, `updateStatusField`); it was run against
+//! GitHub on 2026-12-03, on a board made for it and deleted afterwards:
+//! ten stages were added, the three options that were there kept their
+//! ids and the item on one of them kept its stage.
 
 use super::config::{CONFIG_FILE, RepoRef};
 use super::config_file::{self as cf, Change, J};
 use super::contract::*;
+use super::deliver;
 use super::files;
 use super::github::{gh, graphql, json};
 use super::init::{self, BoardRead, CLI_VERSION};
+use super::pr_branch::{self as prb, Decision, LabelsDone, Sent};
+use super::skill_copy;
 use crate::factory::deliver::Tools;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -776,10 +781,14 @@ pub fn apply_labels(
     diff: &LabelDiff,
     force: bool,
     say: &mut dyn FnMut(String),
-) {
+) -> LabelsDone {
+    let mut done = LabelsDone::default();
     for l in &diff.missing {
         match create_label(tools, cwd, repo, l) {
-            Ok(()) => say(format!("label created: {}", l.name)),
+            Ok(()) => {
+                done.created.push(l.name.clone());
+                say(format!("label created: {}", l.name))
+            }
             Err(e) => say(format!("! label {} was not created: {e}", l.name)),
         }
     }
@@ -800,7 +809,10 @@ pub fn apply_labels(
             ],
             "gh label edit",
         ) {
-            Ok(_) => say(format!("label updated: {}", l.name)),
+            Ok(_) => {
+                done.updated.push(l.name.clone());
+                say(format!("label updated: {}", l.name))
+            }
             Err(e) => say(format!("! label {} was not updated: {e}", l.name)),
         }
     }
@@ -817,10 +829,14 @@ pub fn apply_labels(
             continue;
         }
         match delete_label(tools, cwd, repo, name) {
-            Ok(_) => say(format!("discontinued label removed: {name}")),
+            Ok(_) => {
+                done.removed.push(name.clone());
+                say(format!("discontinued label removed: {name}"))
+            }
             Err(e) => say(format!("! label {name} was not removed: {e}")),
         }
     }
+    done
 }
 
 /// `Ok(false)`: it was not there.
@@ -1092,14 +1108,73 @@ pub fn config_stale(local: &Local) -> Option<Stale> {
     })
 }
 
+/// A file that travels in the pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrFile {
+    pub path: String,
+    pub reason: String,
+    pub content: String,
+    /// The agent whose skill copy this is, for a skill's file.
+    pub agent: Option<String>,
+}
+
+/// An update by pull request (spec §44.1): what was read of the base.
+#[derive(Debug, Clone, Default)]
+pub struct PrPlan {
+    pub branch: String,
+    pub base: String,
+    /// The branch is already on the remote: the commit is added to it.
+    pub exists: bool,
+    /// The flow's files that differ from the template on the base.
+    pub files: Vec<PrFile>,
+    /// The files of skill copies the base versions.
+    pub skill_files: Vec<PrFile>,
+    /// The file on the base; `None` when the base does not version it.
+    pub remote_config: Option<String>,
+    /// Whether the file travels, as far as the plan can say.
+    pub config: Decision,
+    pub config_in_pr: Option<bool>,
+}
+
+impl PrPlan {
+    /// The agents whose copy is in the commit, in the order found.
+    pub fn agents_in_pr(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for f in &self.skill_files {
+            if let Some(a) = &f.agent
+                && !out.contains(a)
+            {
+                out.push(a.clone());
+            }
+        }
+        out
+    }
+}
+
+/// How an update by pull request was asked for.
+#[derive(Debug, Clone, Default)]
+pub struct PrAsk {
+    pub branch: String,
+    pub config_in_pr: Option<bool>,
+    pub skill_in_pr: Option<bool>,
+}
+
 /// The plan of `project update`.
 #[derive(Debug, Clone, Default)]
 pub struct UpdatePlan {
     pub stale: Option<Stale>,
     /// The regenerated file, when it can be.
     pub config: Option<Change>,
+    /// The flow's files in the checkout; empty in a pull request's plan,
+    /// where they are compared with the base instead.
     pub files: Vec<files::FilePlan>,
     pub labels: LabelDiff,
+    /// The copies of spec-wave's skill that are not this version's.
+    pub skills: Vec<skill_copy::Job>,
+    pub pr: Option<PrPlan>,
+    /// A pull request was asked for and cannot be prepared: nothing is
+    /// done in its place.
+    pub refused: Option<String>,
     /// Reads that failed: each is a line, and its part is left out.
     pub warnings: Vec<String>,
 }
@@ -1110,6 +1185,16 @@ pub struct Skip {
     pub config: bool,
     pub files: bool,
     pub labels: bool,
+    pub skill: bool,
+}
+
+/// What `update` was asked.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateAsk {
+    pub skip: Skip,
+    /// The skill copies of the home folder, not the repository's.
+    pub global: bool,
+    pub pr: Option<PrAsk>,
 }
 
 impl UpdatePlan {
@@ -1120,14 +1205,47 @@ impl UpdatePlan {
             .count()
     }
 
+    /// The files the pull request would carry, the file included.
+    pub fn pr_files(&self) -> usize {
+        self.pr.as_ref().map_or(0, |p| {
+            p.files.len() + p.skill_files.len() + usize::from(p.config.included)
+        })
+    }
+
     pub fn total(&self) -> usize {
         usize::from(self.config.as_ref().is_some_and(Change::changed))
             + self.files_to_write()
             + self.labels.total()
+            + self.skills.len()
+            + self.pr.as_ref().map_or(0, |p| {
+                p.files.len()
+                    // a file that only differs from the base is work too
+                    + usize::from(p.config.included && self.config.is_none())
+            })
     }
 
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if !self.skills.is_empty() {
+            out.push("spec-wave's skill, on this machine:".to_string());
+            let in_pr = self
+                .pr
+                .as_ref()
+                .map(PrPlan::agents_in_pr)
+                .unwrap_or_default();
+            for j in &self.skills {
+                out.push(format!(
+                    "  write     {} ({}){}",
+                    j.dest.display(),
+                    j.reason,
+                    if in_pr.iter().any(|a| a == j.target.name) {
+                        "; also in the pull request"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
         if let Some(stale) = &self.stale {
             out.push(format!("{CONFIG_FILE}:"));
             out.push(format!(
@@ -1150,6 +1268,41 @@ impl UpdatePlan {
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Some(pr) = &self.pr {
+            out.push(format!(
+                "Pull request ({} → {}){}:",
+                pr.branch,
+                pr.base,
+                if pr.exists {
+                    ", a branch that is already on the remote: the commit is added to it"
+                } else {
+                    ""
+                }
+            ));
+            for f in pr.files.iter().chain(&pr.skill_files) {
+                out.push(format!(
+                    "  send      {} ({}{})",
+                    f.path,
+                    f.reason,
+                    match &f.agent {
+                        Some(a) => format!(" — skill {a}"),
+                        None => String::new(),
+                    }
+                ));
+            }
+            out.push(format!(
+                "  {}  {CONFIG_FILE} ({})",
+                if pr.config.included {
+                    "send    "
+                } else {
+                    "leave   "
+                },
+                pr.config.reason
+            ));
+            if self.pr_files() == 0 {
+                out.push("  nothing to send: no branch is created".to_string());
             }
         }
         if self.labels.total() > 0 {
@@ -1178,9 +1331,101 @@ impl UpdatePlan {
     }
 }
 
+/// Reads the base for an update by pull request: the flow's files, the
+/// file itself and the skill copies the base versions. Writes nothing.
+fn pr_plan(local: &Local, ask: &PrAsk, skills: &[skill_copy::Job]) -> Result<PrPlan, String> {
+    let root = &local.root;
+    let base = crate::factory::deliver::default_branch(root)?;
+    if ask.branch == base {
+        return Err(format!(
+            "{:?} is the repository's default branch: a pull request needs another",
+            ask.branch
+        ));
+    }
+    let wanted = files::wanted(
+        local.role(),
+        files::Want {
+            workflows: true,
+            tech_context: false,
+        },
+    );
+    let skill_wanted: Vec<(String, skill_copy::RepoFile)> = skills
+        .iter()
+        .flat_map(|j| {
+            skill_copy::repo_files(j, root)
+                .into_iter()
+                .map(|f| (j.target.name.to_string(), f))
+        })
+        .collect();
+    let mut paths: Vec<String> = wanted.iter().map(|(p, _, _)| p.clone()).collect();
+    paths.push(CONFIG_FILE.to_string());
+    paths.extend(skill_wanted.iter().map(|(_, f)| f.rel.clone()));
+    let mut remote = deliver::read_files(root, &base, &paths)?.into_iter();
+    let mut plan = PrPlan {
+        branch: ask.branch.clone(),
+        exists: deliver::on_remote(root, &ask.branch)?,
+        config_in_pr: ask.config_in_pr,
+        ..Default::default()
+    };
+    for (path, content, _) in wanted {
+        let reason = match remote.next().flatten() {
+            None => "ausente",
+            Some(have) if have != content => "desatualizado",
+            Some(_) => continue,
+        };
+        plan.files.push(PrFile {
+            path,
+            reason: reason.to_string(),
+            content,
+            agent: None,
+        });
+    }
+    plan.remote_config = remote.next().flatten();
+    for (agent, file) in skill_wanted {
+        let have = remote.next().flatten();
+        let desired = match file.content {
+            skill_copy::RepoContent::Whole(text) => text,
+            // the block goes into what the base has, not into the local
+            // file: its uncommitted edits are nobody's to publish
+            skill_copy::RepoContent::Block(block) => {
+                skill_copy::merge_agents_content(have.as_deref().unwrap_or(""), &block)
+            }
+        };
+        let d = prb::decide_skill_in_pr(have.as_deref(), Some(&desired), ask.skill_in_pr);
+        if d.included {
+            plan.skill_files.push(PrFile {
+                path: file.rel,
+                reason: d.reason,
+                content: desired,
+                agent: Some(agent),
+            });
+        }
+    }
+    plan.base = base;
+    Ok(plan)
+}
+
 /// Reads everything `update` compares. Writes nothing.
-pub fn update_plan(tools: &Tools, local: &Local, skip: Skip, now: &str) -> UpdatePlan {
+pub fn update_plan(tools: &Tools, local: &Local, ask: &UpdateAsk, now: &str) -> UpdatePlan {
+    let skip = ask.skip;
     let mut plan = UpdatePlan::default();
+    if !skip.skill {
+        let base = if ask.global {
+            match std::env::var_os("HOME") {
+                Some(home) => Some(PathBuf::from(home)),
+                None => {
+                    plan.warnings
+                        .push("no home folder: the skill copies were not compared".into());
+                    None
+                }
+            }
+        } else {
+            Some(local.root.clone())
+        };
+        if let Some(base) = base {
+            plan.skills = skill_copy::detect(&base, ask.global);
+        }
+    }
     if !skip.config {
         plan.stale = config_stale(local);
         if plan.stale.as_ref().is_some_and(|s| s.can_apply) {
@@ -1203,7 +1448,37 @@ pub fn update_plan(tools: &Tools, local: &Local, skip: Skip, now: &str) -> Updat
             }
         }
     }
-    if !skip.files {
+    let mut by_pr = false;
+    if let Some(pr) = ask.pr.as_ref().filter(|_| !skip.files) {
+        match pr_plan(local, pr, &plan.skills) {
+            Ok(mut read) => {
+                read.config = if skip.config {
+                    Decision {
+                        included: false,
+                        reason: "--skip-config".into(),
+                    }
+                } else {
+                    prb::decide_config_in_pr(
+                        read.remote_config.as_deref(),
+                        std::fs::read_to_string(&local.path).ok().as_deref(),
+                        plan.config.is_some(),
+                        pr.config_in_pr,
+                    )
+                };
+                plan.pr = Some(read);
+                by_pr = true;
+            }
+            Err(e) => {
+                plan.refused = Some(format!("the pull request cannot be prepared: {e}"));
+                return plan;
+            }
+        }
+    } else if ask.pr.is_some() {
+        plan.warnings.push(
+            "--pr with --skip-files does nothing: the pull request is there for the files".into(),
+        );
+    }
+    if !skip.files && !by_pr {
         plan.files = files::plan(
             &local.root,
             local.role(),
@@ -1230,19 +1505,44 @@ pub fn update_plan(tools: &Tools, local: &Local, skip: Skip, now: &str) -> Updat
     plan
 }
 
-/// Applies an update: the labels on GitHub, the files in the checkout,
-/// the file last.
+/// The branch the checkout is on; `None` when it is on none.
+fn current_branch(root: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !name.is_empty() && name != "HEAD").then_some(name)
+}
+
+/// Applies an update: the skill copies on this machine, the labels on
+/// GitHub, then the files: in the checkout, or in one commit offered as
+/// a pull request. The file is written last, and in a pull request that
+/// carries it only after the push, so a push that failed does not leave
+/// it ahead of the repository.
 pub fn update_write(
     tools: &Tools,
     local: &Local,
     plan: &UpdatePlan,
     force_labels: bool,
+    scratch: &Path,
     say: &mut dyn FnMut(String),
 ) -> Result<(), String> {
+    for job in &plan.skills {
+        match skill_copy::apply(job) {
+            Ok(()) => say(format!("skill written: {}", job.target.name)),
+            Err(e) => say(format!(
+                "! skill ({}) was not written: {e}",
+                job.target.name
+            )),
+        }
+    }
+    let mut labels = LabelsDone::default();
     if plan.labels.total() > 0
         && let Some(repo) = local.repo()
     {
-        apply_labels(
+        labels = apply_labels(
             tools,
             &local.root,
             &repo.slug(),
@@ -1251,13 +1551,122 @@ pub fn update_write(
             say,
         );
     }
-    for path in files::write_with(&local.root, &plan.files, true)? {
-        say(format!("file written: {path}"));
+    let write_config = |say: &mut dyn FnMut(String)| -> Result<(), String> {
+        if let Some(change) = &plan.config
+            && cf::write(&local.path, change)?
+        {
+            say(format!("{CONFIG_FILE} updated (v{CLI_VERSION})"));
+        }
+        Ok(())
+    };
+    let Some(pr) = &plan.pr else {
+        for path in files::write_with(&local.root, &plan.files, true)? {
+            say(format!("file written: {path}"));
+        }
+        return write_config(say);
+    };
+    // the decision again, now with the text that will be on disk
+    let desired = match &plan.config {
+        Some(change) => Some(change.after.clone()),
+        None => std::fs::read_to_string(&local.path).ok(),
+    };
+    let config = if pr.config.reason == "--skip-config" {
+        pr.config.clone()
+    } else {
+        prb::decide_config_in_pr(
+            pr.remote_config.as_deref(),
+            desired.as_deref(),
+            false,
+            pr.config_in_pr,
+        )
+    };
+    if !config.included {
+        write_config(say)?;
     }
-    if let Some(change) = &plan.config
-        && cf::write(&local.path, change)?
-    {
-        say(format!("{CONFIG_FILE} updated (v{CLI_VERSION})"));
+    let mut sent: Vec<Sent> = Vec::new();
+    let mut contents: Vec<(String, String)> = Vec::new();
+    for f in pr.files.iter().chain(&pr.skill_files) {
+        sent.push(Sent {
+            path: f.path.clone(),
+            reason: match &f.agent {
+                Some(a) => format!("{} — skill {a}", f.reason),
+                None => f.reason.clone(),
+            },
+        });
+        contents.push((f.path.clone(), f.content.clone()));
+    }
+    if let (true, Some(text)) = (config.included, &desired) {
+        sent.push(Sent {
+            path: CONFIG_FILE.to_string(),
+            reason: config.reason.clone(),
+        });
+        contents.push((CONFIG_FILE.to_string(), text.clone()));
+    }
+    if contents.is_empty() {
+        say("nothing to send in a pull request: no file of the repository differs".into());
+        return Ok(());
+    }
+    let in_pr = pr.agents_in_pr();
+    let local_only: Vec<String> = plan
+        .skills
+        .iter()
+        .map(|j| j.target.name.to_string())
+        .filter(|n| !in_pr.contains(n))
+        .collect();
+    let body = prb::compose_pr_body(&prb::Body {
+        version: CLI_VERSION,
+        base: &pr.base,
+        branch: &pr.branch,
+        files: &sent,
+        config: (pr.config.reason != "--skip-config").then_some(&config),
+        labels: Some(&labels),
+        skill_in_pr: &in_pr,
+        skill_local: &local_only,
+    });
+    let done = deliver::publish_change(
+        tools,
+        &local.root,
+        scratch,
+        &deliver::ChangeSet {
+            branch: &pr.branch,
+            files: &contents,
+            removals: &[],
+            message: &prb::build_commit_message(CLI_VERSION, &sent),
+            title: &prb::compose_pr_title(CLI_VERSION),
+            body: &body,
+        },
+    )
+    .map_err(|e| format!("the files were not sent to {:?}: {e}", pr.branch))?;
+    match &done.commit {
+        Some(sha) => say(format!(
+            "commit {} pushed to {} ({} file(s))",
+            &sha[..sha.len().min(7)],
+            done.branch,
+            contents.len()
+        )),
+        None => say(format!(
+            "{} already holds these changes: no new commit",
+            done.branch
+        )),
+    }
+    match (&done.pr_url, &done.pr_error) {
+        (Some(url), _) if done.pr_created => say(format!("pull request opened: {url}")),
+        (Some(url), _) => say(format!("pull request already open: {url}")),
+        (None, Some(e)) => say(format!(
+            "! the commit was pushed and the pull request was not opened: {e}"
+        )),
+        (None, None) => say(format!(
+            "{} has nothing beyond {} and no open pull request: nothing to review",
+            done.branch, done.base
+        )),
+    }
+    if config.included {
+        write_config(say)?;
+        say(prb::cleanup_hint(
+            CONFIG_FILE,
+            &done.base,
+            current_branch(&local.root).as_deref(),
+        ));
     }
     Ok(())
 }
@@ -1283,12 +1692,30 @@ pub struct UninstallPlan {
     /// the template still.
     pub files: Vec<(String, bool)>,
     pub config: Option<PathBuf>,
+    /// With `--pr`: the flow's files that are on the base, removed there
+    /// by pull request (spec §44.3). The checkout is then left alone.
+    pub pr: Option<UninstallPr>,
+    /// A pull request was asked for and cannot be prepared: nothing is
+    /// done in its place.
+    pub refused: Option<String>,
     pub warnings: Vec<String>,
+}
+
+/// The pull request that removes the flow's files from the repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UninstallPr {
+    pub branch: String,
+    pub base: String,
+    pub exists: bool,
+    pub paths: Vec<String>,
 }
 
 impl UninstallPlan {
     pub fn total(&self) -> usize {
-        self.labels.len() + self.files.len() + usize::from(self.config.is_some())
+        self.labels.len()
+            + self.files.len()
+            + usize::from(self.config.is_some())
+            + self.pr.as_ref().map_or(0, |p| p.paths.len())
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -1313,6 +1740,24 @@ impl UninstallPlan {
                 ));
             }
         }
+        if let Some(pr) = &self.pr {
+            out.push(format!(
+                "Pull request ({} → {}){}:",
+                pr.branch,
+                pr.base,
+                if pr.exists {
+                    ", a branch that is already on the remote: the commit is added to it"
+                } else {
+                    ""
+                }
+            ));
+            for path in &pr.paths {
+                out.push(format!("  remove    {path}"));
+            }
+            if pr.paths.is_empty() {
+                out.push("  none of the flow's files is on the base: no branch is created".into());
+            }
+        }
         if let Some(path) = &self.config {
             out.push(format!("  remove    {}", path.display()));
         }
@@ -1324,11 +1769,58 @@ impl UninstallPlan {
     }
 }
 
-pub fn uninstall_plan(tools: &Tools, local: &Local, keep: Keep) -> UninstallPlan {
+/// Reads the base for the pull request that removes the flow's files.
+fn uninstall_pr(local: &Local, branch: &str) -> Result<UninstallPr, String> {
+    let root = &local.root;
+    let base = crate::factory::deliver::default_branch(root)?;
+    if branch == base {
+        return Err(format!(
+            "{branch:?} is the repository's default branch: a pull request needs another"
+        ));
+    }
+    let paths: Vec<String> = files::wanted(
+        local.role(),
+        files::Want {
+            workflows: true,
+            tech_context: false,
+        },
+    )
+    .into_iter()
+    .map(|(p, _, _)| p)
+    .collect();
+    let there = deliver::read_files(root, &base, &paths)?;
+    Ok(UninstallPr {
+        branch: branch.to_string(),
+        exists: deliver::on_remote(root, branch)?,
+        paths: paths
+            .into_iter()
+            .zip(there)
+            .filter_map(|(p, have)| have.map(|_| p))
+            .collect(),
+        base,
+    })
+}
+
+/// `pr` is the branch of `--pr`: the files are then removed on the base
+/// by pull request, and the checkout's are left for the merge.
+pub fn uninstall_plan(tools: &Tools, local: &Local, keep: Keep, pr: Option<&str>) -> UninstallPlan {
     let mut plan = UninstallPlan {
         repo: local.repo().map(|r| r.slug()).unwrap_or_default(),
         ..Default::default()
     };
+    let mut by_pr = false;
+    if let Some(branch) = pr.filter(|_| !keep.files) {
+        match uninstall_pr(local, branch) {
+            Ok(read) => {
+                plan.pr = Some(read);
+                by_pr = true;
+            }
+            Err(e) => {
+                plan.refused = Some(format!("the pull request cannot be prepared: {e}"));
+                return plan;
+            }
+        }
+    }
     if !keep.labels && !local.is_code() {
         if plan.repo.is_empty() {
             plan.warnings.push(format!(
@@ -1349,7 +1841,7 @@ pub fn uninstall_plan(tools: &Tools, local: &Local, keep: Keep) -> UninstallPlan
             }
         }
     }
-    if !keep.files {
+    if !keep.files && !by_pr {
         plan.files = files::plan(
             &local.root,
             local.role(),
@@ -1373,6 +1865,7 @@ pub fn uninstall_write(
     tools: &Tools,
     local: &Local,
     plan: &UninstallPlan,
+    scratch: &Path,
     say: &mut dyn FnMut(String),
 ) {
     let mut removed = 0;
@@ -1401,6 +1894,45 @@ pub fn uninstall_write(
             "files removed from the checkout: {gone} of {} (commit the removal; nothing was pushed)",
             plan.files.len()
         ));
+    }
+    if let Some(pr) = plan.pr.as_ref().filter(|p| !p.paths.is_empty()) {
+        let change = deliver::ChangeSet {
+            branch: &pr.branch,
+            files: &[],
+            removals: &pr.paths,
+            message: &prb::uninstall_message(&pr.paths),
+            title: &prb::uninstall_title(),
+            body: &prb::uninstall_body(&pr.base, &pr.branch, &pr.paths, removed),
+        };
+        match deliver::publish_change(tools, &local.root, scratch, &change) {
+            Ok(done) => {
+                match &done.commit {
+                    Some(sha) => say(format!(
+                        "commit {} pushed to {}: {} file(s) removed",
+                        &sha[..sha.len().min(7)],
+                        done.branch,
+                        pr.paths.len()
+                    )),
+                    None => say(format!(
+                        "{} already holds the removal: no new commit",
+                        done.branch
+                    )),
+                }
+                match (&done.pr_url, &done.pr_error) {
+                    (Some(url), _) if done.pr_created => say(format!("pull request opened: {url}")),
+                    (Some(url), _) => say(format!("pull request already open: {url}")),
+                    (None, Some(e)) => say(format!(
+                        "! the commit was pushed and the pull request was not opened: {e}"
+                    )),
+                    (None, None) => {}
+                }
+                say("the checkout's files are left: they go with the merge and a pull".into());
+            }
+            Err(e) => say(format!(
+                "! the files were not removed on {:?}: {e}",
+                pr.branch
+            )),
+        }
     }
     if let Some(path) = &plan.config {
         match std::fs::remove_file(path) {

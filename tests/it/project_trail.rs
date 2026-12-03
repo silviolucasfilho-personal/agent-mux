@@ -422,7 +422,7 @@ case "$1" in
     n=$(printf '%s\n' "$last" | tail -1 | sed 's/.*project qa \([0-9][0-9]*\).*/\1/')
     printf '%s\n' "${{GH_TOKEN:-none}}" >> "$d/docker-env"
     # the script inside copies its trace store to the mounted folder
-    for a; do case "$a" in *:/agent-mux-traces) : > "${{a%%:/agent-mux-traces}}/traces.db" ;; esac; done
+    for a; do case "$a" in *:/agent-mux-traces) cp "$d/container-$n.db" "${{a%%:/agent-mux-traces}}/traces.db" 2>/dev/null || : > "${{a%%:/agent-mux-traces}}/traces.db" ;; esac; done
     cp "$d/answer-$n.json" "$d/issue-$n.json" 2>/dev/null
     ;;
 esac
@@ -466,10 +466,56 @@ exit 0
     assert!(!ok && out.contains("--container needs an image"), "{out}");
     assert!(lines(&f, "docker-calls").is_empty());
 
+    // the store the first target's sessions leave inside its container
+    {
+        use agent_mux::tracing::store::{OpenOptions, open_rw};
+        let inside = f.root.join("container-1.db");
+        drop(
+            open_rw(
+                &inside,
+                OpenOptions {
+                    run_id: "run-inside".into(),
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        rusqlite::Connection::open(&inside)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO launches (id, run_id, agent_mux_session, profile, provider, cwd,
+                     project_slug, content_mode, correlation_plan, started_ns, agent_mux_version,
+                     metadata)
+                   VALUES ('l-inside', 'run-inside', 0, 'Claude Code', 'claude', '/spec-wave-work',
+                     '-w', 'full', 'deterministic', 5, 'test', '{\"project\":{\"item\":1}}');",
+            )
+            .unwrap();
+    }
     answer(&f, 1, 1, &[(1, Verdict::Pass)], &[]);
     answer(&f, 2, 1, &[(1, Verdict::Pass)], &[]);
     let (ok, out) = run(&["run", "3", "--image", "acme/qa:1"]);
     assert!(ok, "{out}");
+    // its sessions are in this machine's store now; the second target's
+    // store was empty
+    assert!(
+        out.contains(
+            "the sessions of #1 were added to this machine's trace store (1 runs, 1 launches)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("the sessions of #2 were added to this machine's trace store (nothing new)"),
+        "{out}"
+    );
+    let merged: i64 = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM launches WHERE id = 'l-inside' AND cwd = '/spec-wave-work'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(merged, 1);
     let calls = lines(&f, "docker-calls");
     let runs: Vec<&String> = calls.iter().filter(|c| c.starts_with("run ")).collect();
     assert_eq!(runs.len(), 2, "{calls:#?}");
@@ -496,12 +542,6 @@ exit 0
             "{call}"
         );
         assert!(call.contains("set -euo pipefail"), "{call}");
-        assert!(
-            out.contains(&format!(
-                "the sessions of #{n} are in a trace store of their own: AGENT_MUX_TRACE_DB="
-            )),
-            "{out}"
-        );
         assert!(call.contains("git clone /repo /spec-wave-work"), "{call}");
         assert!(
             call.contains(&format!("agent-mux project qa {n}")),
