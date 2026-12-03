@@ -319,6 +319,20 @@ pub struct Started {
     pub tail: Vec<String>,
 }
 
+/// The workflow runs of the open item, as GitHub last listed them
+/// (spec §44.6): whoever started them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRuns {
+    pub number: u64,
+    pub runs: Result<Vec<crate::project::actions::Run>, String>,
+}
+
+/// Where a read of an item's workflow runs arrives.
+type ActionRunsRx = Receiver<Result<Vec<crate::project::actions::Run>, String>>;
+
+/// How often the open item's workflow runs are read again.
+pub const ACTION_RUNS_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How many lines of a process's output the card shows.
 pub const STARTED_TAIL: usize = 4;
 
@@ -395,6 +409,12 @@ pub struct ProjectView {
     /// The processes this screen started on an item, each followed
     /// through the end of its output (spec §43.9).
     pub started: Vec<Started>,
+    /// `[project] engine = "actions"`: the repository's workflows run
+    /// the document steps, so the card shows their runs.
+    pub actions_engine: bool,
+    pub action_runs: Option<ActionRuns>,
+    action_runs_at: Option<Instant>,
+    action_rx: Option<(u64, ActionRunsRx)>,
     dispatches_at: Option<Instant>,
     pub checks: Option<Vec<Check>>,
     /// The read tabs of the milestones looked at since the last sync.
@@ -486,6 +506,10 @@ impl ProjectView {
             checks: None,
             milestone_reads: Vec::new(),
             milestone_pending: Vec::new(),
+            actions_engine: false,
+            action_runs: None,
+            action_runs_at: None,
+            action_rx: None,
             milestone_rx: Vec::new(),
             syncing_since: None,
             modal: None,
@@ -734,6 +758,24 @@ impl ProjectView {
         });
         let over = self.started.len().saturating_sub(8);
         self.started.drain(..over);
+    }
+
+    /// The item whose workflow runs are to be read now: the open one,
+    /// with the Actions engine, when they were never read for it or the
+    /// last read is old.
+    pub fn actions_due(&self) -> Option<(u64, String)> {
+        if !self.actions_engine || self.action_rx.is_some() {
+            return None;
+        }
+        let item = self.open_item()?;
+        let fresh = self
+            .action_runs
+            .as_ref()
+            .is_some_and(|r| r.number == item.number)
+            && self
+                .action_runs_at
+                .is_some_and(|t| t.elapsed() < ACTION_RUNS_EVERY);
+        (!fresh).then(|| (item.number, item.title.clone()))
     }
 
     /// Reads the end of the output of the open item's process.
@@ -3810,6 +3852,14 @@ impl App {
 
     pub fn open_project_in(&mut self, dir: &Path) {
         let mut view = ProjectView::new(dir.to_path_buf());
+        // a stand-in `gh` is a test: the operator's settings are not its
+        view.actions_engine = self.project_gh.is_none()
+            && crate::config::load()
+                .ok()
+                .and_then(|c| c.project)
+                .and_then(|p| p.engine)
+                .and_then(|raw| crate::project::actions::Engine::parse(&raw).ok())
+                .is_some_and(|e| e == crate::project::actions::Engine::Actions);
         let mut stale = true;
         if let (Some(cfg), Some(db)) = (&view.cfg, self.trace_db_path.as_deref())
             && let Ok(conn) = crate::tracing::store::open_ro(db)
@@ -3918,6 +3968,40 @@ impl App {
             let _ = tx.send(read.clone());
             let probe = doctor::probe(&tools, &cfg);
             let _ = htx.send(doctor::checks(&cfg, &read, &probe));
+        });
+    }
+
+    /// Reads the open item's workflow runs on a thread of its own (spec
+    /// §44.6): one `gh run list`, only with the Actions engine, again
+    /// every [`ACTION_RUNS_EVERY`] while the item stays open.
+    fn project_load_actions(&mut self) {
+        let tools = self.project_tools();
+        let Mode::Project(view) = &mut self.mode else {
+            return;
+        };
+        if let Some((number, rx)) = &view.action_rx
+            && let Ok(runs) = rx.try_recv()
+        {
+            view.action_runs = Some(ActionRuns {
+                number: *number,
+                runs,
+            });
+            view.action_runs_at = Some(Instant::now());
+            view.action_rx = None;
+        }
+        let Some((number, title)) = view.actions_due() else {
+            return;
+        };
+        let Some(cfg) = view.cfg.clone() else {
+            return;
+        };
+        let (tx, rx) = channel();
+        view.action_rx = Some((number, rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                crate::project::actions::runs(&tools, &cfg)
+                    .map(|all| crate::project::actions::runs_of(&all, &title)),
+            );
         });
     }
 
@@ -4169,6 +4253,7 @@ impl App {
     /// On the tick: results of reads that finished.
     pub fn project_tick(&mut self) {
         self.project_load_milestone();
+        self.project_load_actions();
         let Mode::Project(view) = &mut self.mode else {
             return;
         };

@@ -2589,3 +2589,136 @@ of spec-wave's `update`, files removed on GitHub by `uninstall`, one
 store for a container's traces, other harnesses in the image, a
 workflow run started elsewhere on the screens, and the Ready history
 from before v32.
+
+## 44. After §43: what it left, as built
+
+Built on 2026-12-03, in one session. §43.13 listed six things; five
+are built and the sixth cannot be (GitHub keeps no history of the
+board's field, so the time an item waited in Ready before agent-mux
+recorded its sightings is not recoverable).
+
+### 44.1 `project update` by pull request (`project::pr_branch`, `deliver::publish_change`)
+
+- **Asked with** `--pr` (the branch `spec-wave/update-v<version>`) or
+  `--branch NAME`. spec-wave's `--branch [name]` takes an optional
+  value; the parser here has no such flag, hence the pair. The name is
+  checked by git's ref rules before any network call
+  (`resolve_branch_name`), and must be under `spec-wave/`, the prefix
+  of every branch a Project pushes: spec-wave accepts any name.
+- **What is compared.** The flow's files are read from the remote's
+  default branch (`deliver::read_files`: one fetch, then `git show`),
+  not from the checkout, and the checkout's `.github/` is not written.
+  spec-wave reads them through the API; the result is the same text.
+- **What travels.** The files that are absent or differ (`ausente`,
+  `desatualizado`); `.spec-wave.json` only when the base versions it
+  and it differs, or on `--config-in-pr` (`decide_config_in_pr`, with
+  spec-wave's reasons); each file of a skill copy by the same rule
+  (`decide_skill_in_pr`). The block of a shared `AGENTS.md` is merged
+  into the base's text, not the local file's.
+- **One commit** (`deliver::publish_change`), in a temporary detached
+  worktree forked from `origin/<default>`, or from the branch when it
+  is already on the remote: a second run stacks a commit, and a run
+  with nothing new makes none. Never forced, never the default branch,
+  hooks off. spec-wave builds the commit through the Git Data API.
+- **The pull request** is the one already open for the branch
+  (`gh pr list --head`), else a new one, not a draft. The title, the
+  commit message and the body are spec-wave's (`compose_pr_title`,
+  `build_commit_message`, `compose_pr_body`; a test compares the body
+  with the one Node renders).
+- **Order**, as in spec-wave: the skill copies on this machine, the
+  labels (always at once: a label cannot be in a commit, and the body
+  lists the ones applied), the commit, the pull request, and the local
+  file last when it travels.
+- **Different from spec-wave:** when the pull request cannot be
+  prepared the command stops. spec-wave falls back to committing the
+  files on the default branch; agent-mux has no such mode to fall
+  back to, and changing the checkout in place of a pull request that
+  was asked for would be a surprise.
+
+### 44.2 spec-wave's own skill (`project::skill_copy`)
+
+- The port of `commands/install-skill.mjs` (the targets, the four
+  formats, the block of a shared file) and `lib/plugin-skills.mjs`
+  (one folder per command for Codex). The sources are compiled in:
+  `templates/skill/SKILL.md` and the 32 installable files of
+  `plugin/skills` (the `model-prompt*.md` files are prompts the CLI
+  sends to a model, never installed).
+- `update` detects the agents in use by spec-wave's own signals and
+  writes the copies that are absent or differ. `--global` does the
+  same in the home folder; `--skip-skill` leaves them.
+- **Checked:** every copy (the four formats, a merged `AGENTS.md` and
+  the 32 plugin files) is byte for byte what spec-wave 1.7.6's own
+  code writes, compared with Node's output on 2026-12-03.
+- **Not built:** `install-skill` as a command of its own (choosing an
+  agent that is not detected, `--force`). `update` covers the agents
+  in use.
+
+### 44.3 `project uninstall` by pull request
+
+`--pr` (branch `spec-wave/uninstall`) or `--branch NAME`: the flow's
+files that are on the default branch are removed in one commit offered
+as a pull request, and the checkout's are left for the merge. spec-wave
+deletes each file on the default branch with a commit of its own; a
+pull request is agent-mux's way, by the rule that nothing here pushes
+the default branch. The labels and the local file go as before.
+
+### 44.4 A container's traces in the operator's store (`tracing::store::merge`)
+
+- `merge_from(dest, src)` copies, table by table and parents first,
+  the rows `dest` does not have. Rows are told apart by their own ids
+  (text, unique across machines); SQLite's row numbers are not copied,
+  so the destination's full-text and change triggers treat each row as
+  new. A row that is there is never changed, and a second merge adds
+  nothing.
+- `qa-trail run --container` merges each target's store when its
+  container ends, and says what was added; `--traces-apart` keeps the
+  earlier behaviour. The copy stays beside the log either way.
+- A session's `cwd` is the container's path. Nothing reads the folder
+  of a past session, so it is left as recorded.
+
+### 44.5 Harnesses in the image
+
+`qa-trail image --harness claude,codex,pi`: the three whose npm
+package installs the program agent-mux starts (asked of the registry:
+`@anthropic-ai/claude-code` → `claude`, `@openai/codex` → `codex`,
+`@mariozechner/pi-coding-agent` → `pi`). The npm package of OpenCode is
+a 1.x line and agent-mux needs 2.x, so it is not offered. The build
+runs each program's `--version`.
+
+### 44.6 Workflow runs on the card
+
+- `gh run list --event issues` does not say which issue a run is for.
+  The flow's workflows set no `run-name`, so GitHub titles such a run
+  with the issue's title: `actions::runs_of` matches on it. Two issues
+  with one title share their runs, and a title changed after a run
+  hides it; both are said in the guide.
+- Read only with the Actions engine on, on a thread, when the item
+  opens and every 30 seconds while it is open: one call each time.
+
+### 44.7 Run against GitHub
+
+On a private board created for it on the operator's account and
+deleted afterwards (2026-12-03):
+
+- `refresh --stages --yes`: the field had three options (two canonical
+  and one invented) and one item on `✅ Ready`. Afterwards it had
+  thirteen, the twelve canonical in order and the invented one last;
+  the three kept their ids; the item was still on `✅ Ready`.
+- `refresh --config --yes` wrote the ids of that board's fields.
+
+Not run against GitHub: what writes to a repository (the variable and
+label writes of `mode`, `update` and `uninstall`, the pull requests of
+§44.1 and §44.3, the Actions engine). The session's token cannot delete
+a repository, so one made for the test would have stayed on the
+account. The git side of the pull requests ran against a real bare
+repository.
+
+### 44.8 Tests
+
+- `tests/it/project_admin.rs`: `update --pr` (the plan, the one
+  commit, the block merged into the base's file, the copy that stays
+  local, the second run), the skill copies alone, `uninstall --pr`.
+- `tests/it/project_trail.rs`: a container target's store merged into
+  the cycle's store.
+- Unit tests for the pure rules, the merge, the image and the card.
+

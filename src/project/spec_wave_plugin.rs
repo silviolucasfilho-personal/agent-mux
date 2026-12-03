@@ -1,0 +1,38 @@
+// Generated from spec-wave 1.7.6 src/plugin/skills: the files an agent
+// gets (the model-prompt files are left out). Skill, then path inside
+// it, in the order spec-wave walks them.
+#[rustfmt::skip]
+pub const PLUGIN_SKILL_FILES: &[(&str, &str, &str)] = &[
+    ("audit", "SKILL.md", include_str!("spec_wave_templates/plugin/audit/SKILL.md")),
+    ("bug", "SKILL.md", include_str!("spec_wave_templates/plugin/bug/SKILL.md")),
+    ("decompose", "SKILL.md", include_str!("spec_wave_templates/plugin/decompose/SKILL.md")),
+    ("doctor", "SKILL.md", include_str!("spec_wave_templates/plugin/doctor/SKILL.md")),
+    ("fix-pr", "SKILL.md", include_str!("spec_wave_templates/plugin/fix-pr/SKILL.md")),
+    ("implement", "SKILL.md", include_str!("spec_wave_templates/plugin/implement/SKILL.md")),
+    ("info", "SKILL.md", include_str!("spec_wave_templates/plugin/info/SKILL.md")),
+    ("issue", "SKILL.md", include_str!("spec_wave_templates/plugin/issue/SKILL.md")),
+    ("merge", "SKILL.md", include_str!("spec_wave_templates/plugin/merge/SKILL.md")),
+    ("move", "SKILL.md", include_str!("spec_wave_templates/plugin/move/SKILL.md")),
+    ("order", "SKILL.md", include_str!("spec_wave_templates/plugin/order/SKILL.md")),
+    ("plan", "SKILL.md", include_str!("spec_wave_templates/plugin/plan/SKILL.md")),
+    ("plan", "reference/tech-context.md", include_str!("spec_wave_templates/plugin/plan/reference/tech-context.md")),
+    ("preparar-feature", "SKILL.md", include_str!("spec_wave_templates/plugin/preparar-feature/SKILL.md")),
+    ("preparar-feature", "reference/critica.md", include_str!("spec_wave_templates/plugin/preparar-feature/reference/critica.md")),
+    ("preparar-specs", "SKILL.md", include_str!("spec_wave_templates/plugin/preparar-specs/SKILL.md")),
+    ("preparar-specs", "reference/armadilhas.md", include_str!("spec_wave_templates/plugin/preparar-specs/reference/armadilhas.md")),
+    ("preparar-specs", "reference/revisao.md", include_str!("spec_wave_templates/plugin/preparar-specs/reference/revisao.md")),
+    ("qa", "SKILL.md", include_str!("spec_wave_templates/plugin/qa/SKILL.md")),
+    ("qa-executor", "SKILL.md", include_str!("spec_wave_templates/plugin/qa-executor/SKILL.md")),
+    ("qa-lead", "SKILL.md", include_str!("spec_wave_templates/plugin/qa-lead/SKILL.md")),
+    ("ready", "SKILL.md", include_str!("spec_wave_templates/plugin/ready/SKILL.md")),
+    ("rfc", "SKILL.md", include_str!("spec_wave_templates/plugin/rfc/SKILL.md")),
+    ("run", "SKILL.md", include_str!("spec_wave_templates/plugin/run/SKILL.md")),
+    ("setup", "SKILL.md", include_str!("spec_wave_templates/plugin/setup/SKILL.md")),
+    ("spec", "SKILL.md", include_str!("spec_wave_templates/plugin/spec/SKILL.md")),
+    ("story", "SKILL.md", include_str!("spec_wave_templates/plugin/story/SKILL.md")),
+    ("task", "SKILL.md", include_str!("spec_wave_templates/plugin/task/SKILL.md")),
+    ("triage", "SKILL.md", include_str!("spec_wave_templates/plugin/triage/SKILL.md")),
+    ("uninstall", "SKILL.md", include_str!("spec_wave_templates/plugin/uninstall/SKILL.md")),
+    ("update", "SKILL.md", include_str!("spec_wave_templates/plugin/update/SKILL.md")),
+    ("workflow", "SKILL.md", include_str!("spec_wave_templates/plugin/workflow/SKILL.md")),
+];

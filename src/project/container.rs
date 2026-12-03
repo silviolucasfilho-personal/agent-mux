@@ -155,17 +155,72 @@ pub fn traced(script: &str) -> String {
     )
 }
 
+/// The harnesses the image can hold: the name, its npm package and the
+/// program it installs (asked of the registry with `npm view <package>
+/// bin` on 2026-12-03). The others are installed some other way: one of
+/// those goes in an image built `FROM` this one.
+pub const IMAGE_HARNESSES: [(&str, &str, &str); 3] = [
+    ("claude", "@anthropic-ai/claude-code", "claude"),
+    ("codex", "@openai/codex", "codex"),
+    ("pi", "@mariozechner/pi-coding-agent", "pi"),
+];
+
+/// The harnesses of `--harness a,b` (spec §44.5), in the order given
+/// and once each; Claude Code when none is named, none with
+/// `--no-harness`.
+pub fn image_harnesses(raw: Option<&str>, none: bool) -> Result<Vec<&'static str>, String> {
+    if none {
+        return Ok(Vec::new());
+    }
+    let Some(raw) = raw else {
+        return Ok(vec!["claude"]);
+    };
+    let mut out: Vec<&'static str> = Vec::new();
+    for word in raw.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        let name = if word == "claude-code" {
+            "claude"
+        } else {
+            word
+        };
+        match IMAGE_HARNESSES.iter().find(|(n, _, _)| *n == name) {
+            Some((n, _, _)) if !out.contains(n) => out.push(n),
+            Some(_) => {}
+            None => {
+                return Err(format!(
+                    "the image cannot install {word:?}: it knows {} (another harness goes in an image built FROM this one)",
+                    IMAGE_HARNESSES.map(|(n, _, _)| n).join(", ")
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The Dockerfile of an image that holds what the default command needs
 /// (spec §43.11): a Linux build of agent-mux from a checkout of it,
-/// `git`, `gh` and, unless it is left out, Claude Code. Written and
-/// built by `agent-mux project qa-trail image`.
-pub fn dockerfile(harness: bool) -> String {
+/// `git`, `gh` and the harnesses named. Written and built by
+/// `agent-mux project qa-trail image`.
+pub fn dockerfile(harnesses: &[&str]) -> String {
+    let packages: Vec<&str> = IMAGE_HARNESSES
+        .iter()
+        .filter(|(n, _, _)| harnesses.contains(n))
+        .map(|(_, package, _)| *package)
+        .collect();
+    let programs: Vec<String> = IMAGE_HARNESSES
+        .iter()
+        .filter(|(n, _, _)| harnesses.contains(n))
+        .map(|(_, _, program)| format!("{program} --version"))
+        .collect();
     include_str!("qa_image.Dockerfile").replace(
         "{{HARNESS}}",
-        if harness {
-            "RUN npm install -g @anthropic-ai/claude-code"
+        &if packages.is_empty() {
+            "# no harness: add yours in an image built FROM this one".to_string()
         } else {
-            "# no harness: add yours in an image built FROM this one"
+            format!(
+                "RUN npm install -g {} \\\n && {}",
+                packages.join(" "),
+                programs.join(" && ")
+            )
         },
     )
 }
@@ -190,11 +245,11 @@ pub fn image_build(
     dir: &Path,
     source: &Path,
     tag: &str,
-    harness: bool,
+    harnesses: &[&str],
 ) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let file = dir.join("Dockerfile");
-    std::fs::write(&file, dockerfile(harness)).map_err(|e| format!("{}: {e}", file.display()))?;
+    std::fs::write(&file, dockerfile(harnesses)).map_err(|e| format!("{}: {e}", file.display()))?;
     let ignore = dir.join("Dockerfile.dockerignore");
     std::fs::write(&ignore, DOCKERIGNORE).map_err(|e| format!("{}: {e}", ignore.display()))?;
     Ok(vec![
@@ -518,7 +573,7 @@ mod tests {
         .unwrap();
         assert!(is_source(&source));
         let out = dir.path().join("image");
-        let args = image_build(&out, &source, IMAGE_TAG, true).unwrap();
+        let args = image_build(&out, &source, IMAGE_TAG, &["claude"]).unwrap();
         assert_eq!(args[..3], ["build", "-t", "agent-mux-qa:local"]);
         assert_eq!(args[5], source.to_string_lossy());
         let file = std::fs::read_to_string(out.join("Dockerfile")).unwrap();
@@ -533,6 +588,18 @@ mod tests {
         );
         // nothing was written in the checkout
         assert_eq!(std::fs::read_dir(&source).unwrap().count(), 1);
-        assert!(!dockerfile(false).contains("claude-code"));
+        assert!(!dockerfile(&[]).contains("claude-code"));
+        // several harnesses are one layer, each checked to start
+        let two = dockerfile(&image_harnesses(Some("codex, claude,codex"), false).unwrap());
+        assert!(two.contains(
+            "RUN npm install -g @anthropic-ai/claude-code @openai/codex \\\n && claude --version && codex --version\n"
+        ), "{two}");
+        assert_eq!(image_harnesses(None, false).unwrap(), vec!["claude"]);
+        assert!(image_harnesses(Some("pi"), true).unwrap().is_empty());
+        assert!(
+            image_harnesses(Some("grok"), false)
+                .unwrap_err()
+                .contains("claude, codex, pi")
+        );
     }
 }

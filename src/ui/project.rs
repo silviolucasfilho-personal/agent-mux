@@ -818,6 +818,30 @@ fn draw_item_screen(f: &mut Frame, area: Rect, v: &ProjectView) {
                     lines.push(Line::raw(format!("   {}", l.trim_start())));
                 }
             }
+            // the workflow runs GitHub lists for this issue, whoever put
+            // the label that started them
+            if let Some(read) = v.action_runs.as_ref().filter(|r| r.number == it.number) {
+                match &read.runs {
+                    Ok(runs) if runs.is_empty() => {}
+                    Ok(runs) => {
+                        lines.push(Line::raw(""));
+                        lines.push(Line::styled(
+                            " workflow runs on GitHub:",
+                            Style::default().fg(Color::Cyan),
+                        ));
+                        for r in runs {
+                            lines.push(Line::raw(format!(
+                                "   {}",
+                                crate::project::actions::run_line(r)
+                            )));
+                        }
+                    }
+                    Err(e) => {
+                        lines.push(Line::raw(""));
+                        lines.push(Line::raw(format!(" workflow runs were not read: {e}")));
+                    }
+                }
+            }
             // what a refine or an estimate proposed, waiting for a yes
             for p in v.proposals.iter().filter(|p| p.number == it.number) {
                 let key = match p.kind {
@@ -1861,6 +1885,50 @@ mod tests {
         // a proposal of another item is not shown here
         v.proposals[0].number = 3;
         assert!(!screen_text(&v, 150, 40).contains("a proposal waits"));
+    }
+
+    #[test]
+    fn the_card_shows_the_issues_workflow_runs_whoever_started_them() {
+        use crate::project::actions::Run;
+        let mut v = view();
+        v.item = Some(crate::app::project::ItemScreen {
+            number: 2,
+            tab: 0,
+            cursor: 0,
+            scroll: 0,
+            back: vec![],
+        });
+        // with the engine off nothing is due, and nothing is drawn
+        assert_eq!(v.actions_due(), None);
+        assert!(!screen_text(&v, 200, 40).contains("workflow runs"));
+        v.actions_engine = true;
+        let (number, title) = v.actions_due().expect("the open item's runs are due");
+        assert_eq!(number, 2);
+        assert_eq!(title, v.open_item().unwrap().title);
+        v.action_runs = Some(crate::app::project::ActionRuns {
+            number: 2,
+            runs: Ok(vec![Run {
+                id: 91,
+                status: "in_progress".into(),
+                conclusion: String::new(),
+                workflow: "Generate Spec".into(),
+                url: "https://github.com/acme/hub/actions/runs/91".into(),
+                event: "issues".into(),
+                title,
+                created: "2026-12-03T10:00:00Z".into(),
+            }]),
+        });
+        let text = screen_text(&v, 200, 40);
+        assert!(text.contains("workflow runs on GitHub:"), "{text}");
+        assert!(
+            text.contains("Generate Spec · in progress · 2026-12-03T10:00:00Z · https://github.com/acme/hub/actions/runs/91"),
+            "{text}"
+        );
+        // a read that failed says so; another item's runs are not this one's
+        v.action_runs.as_mut().unwrap().runs = Err("gh run list: no".into());
+        assert!(screen_text(&v, 200, 40).contains("workflow runs were not read: gh run list: no"));
+        v.item.as_mut().unwrap().number = 3;
+        assert!(!screen_text(&v, 200, 40).contains("workflow runs"));
     }
 
     #[test]

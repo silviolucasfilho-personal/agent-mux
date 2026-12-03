@@ -43,17 +43,25 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
         --stages adds the canonical stages the board's field Etapa lacks, every
         option that is there keeping its id; --config brings .spec-wave.json up to
         the board (its ids) and to this version
-  agent-mux project update [--skip-config] [--skip-files] [--skip-labels] [--force-labels] [--yes]
+  agent-mux project update [--skip-config] [--skip-files] [--skip-labels] [--skip-skill] [--global] [--force-labels] [--yes]
+        [--pr | --branch NAME] [--config-in-pr | --no-config-in-pr] [--skill-in-pr | --no-skill-in-pr]
         the installation brought up to this version of the flow: .spec-wave.json,
         the workflows and issue templates in the checkout, and the labels (a
         discontinued label on an open issue is kept unless --force-labels)
-  agent-mux project uninstall [--skip-labels] [--skip-files] [--keep-config] [--yes]
+        and spec-wave's own skill for the coding agents in use here (--global:
+        the home folder's copies). --pr sends the files as one commit on
+        spec-wave/update-v<version> and opens a pull request, leaving the
+        checkout's .github/ alone; .spec-wave.json and a skill copy travel only
+        when the default branch already versions them
+  agent-mux project uninstall [--skip-labels] [--skip-files] [--keep-config] [--pr | --branch NAME] [--yes]
         removes what init put there: the flow's labels (from every issue), its
         files in the checkout and .spec-wave.json. Never the board
+        --pr removes the files on the default branch by pull request instead
+        (spec-wave/uninstall), and leaves the checkout's for the merge
         each of the five: without --yes only what would change. They are the only
         commands that change a .spec-wave.json that exists, serialized as
         spec-wave's own CLI writes it. Files are changed in the checkout, for you
-        to commit; nothing is pushed
+        to commit; nothing is pushed unless --pr asks for a pull request
   agent-mux project spec-wave <command> […]
         spec-wave's own CLI, run in the folder of the file: `spec-wave` on PATH,
         else `npx @spec-wave/cli@<the file's version>`
@@ -133,7 +141,7 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
   agent-mux project qa-trail plan <milestone> [--harness H] [--critic H] [--dry-run]
         the QA of a milestone, by its number or title: write and audit the QA plan
         of each Feature that has none (the qa-plan step), and say which are ready
-  agent-mux project qa-trail run <milestone> [--only f1,f2] [--max-cycles N] [--parallel N] [--harness H] [--dry-run] [--container [--image I] [--container-command \"…\"]]
+  agent-mux project qa-trail run <milestone> [--only f1,f2] [--max-cycles N] [--parallel N] [--harness H] [--dry-run] [--container [--image I] [--container-command \"…\"] [--traces-apart]]
         one cycle: `project qa` on every Feature of the milestone that is in QA,
         each a process of its own, only when all of them are qa-ready. Writes the
         cycle's report (a pull request under docs/qa/) and the block in the
@@ -144,7 +152,7 @@ const USAGE: &str = "agent-mux project — a spec-wave repository's work items, 
         here; the image must hold what runs inside (`agent-mux project qa`). The
         sessions inside keep a trace store of their own, copied to this machine
         when the target ends
-  agent-mux project qa-trail image [--tag T] [--source DIR] [--no-harness] [--yes]
+  agent-mux project qa-trail image [--tag T] [--source DIR] [--harness claude,codex,pi | --no-harness] [--yes]
         an image for --container: a Linux build of agent-mux (from a checkout of
         it, --source or this folder), git, gh and Claude Code. Without --yes, the
         Dockerfile and the build command
@@ -270,6 +278,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--container-command",
     "--tag",
     "--source",
+    "--branch",
 ];
 
 struct Args {
@@ -2093,15 +2102,17 @@ fn qa_trail_image(a: &Args) -> anyhow::Result<()> {
     }
     let tag = a.value("--tag").unwrap_or(container::IMAGE_TAG);
     let dir = crate::tracing::analysis::default_snapshot_dir().join("project-qa-image");
-    let args = container::image_build(&dir, &source, tag, !a.flag("--no-harness"))
+    let harnesses = container::image_harnesses(a.value("--harness"), a.flag("--no-harness"))
         .map_err(|x| anyhow::anyhow!(x))?;
+    let args =
+        container::image_build(&dir, &source, tag, &harnesses).map_err(|x| anyhow::anyhow!(x))?;
     println!(
         "The image `{tag}`: agent-mux (built from {}), git, gh{}",
         source.display(),
-        if a.flag("--no-harness") {
-            ""
+        if harnesses.is_empty() {
+            String::new()
         } else {
-            " and Claude Code"
+            format!(" and {}", harnesses.join(", "))
         }
     );
     println!("  Dockerfile: {}", dir.join("Dockerfile").display());
@@ -2757,6 +2768,8 @@ async fn cmd_qa_trail(a: &Args) -> anyhow::Result<()> {
     let queue = std::sync::Mutex::new(targets.iter().collect::<std::collections::VecDeque<_>>());
     let outcomes: std::sync::Mutex<BTreeMap<u64, Outcome>> = std::sync::Mutex::new(BTreeMap::new());
     let timeout = std::time::Duration::from_secs(settings.feature_timeout_min * 60);
+    // a container's sessions go into this machine's store when it ends
+    let traces_apart = a.flag("--traces-apart");
     std::thread::scope(|scope| {
         for _ in 0..parallel.min(targets.len()) {
             scope.spawn(|| {
@@ -2800,15 +2813,10 @@ async fn cmd_qa_trail(a: &Args) -> anyhow::Result<()> {
                         ) {
                             Ok(end) => {
                                 timed_out = end.timed_out;
-                                if let Some(store) = traces
-                                    .map(|d| d.join("traces.db"))
-                                    .filter(|f| f.exists())
+                                if let Some(store) =
+                                    traces.map(|d| d.join("traces.db")).filter(|f| f.exists())
                                 {
-                                    println!(
-                                        "  the sessions of #{} are in a trace store of their own: AGENT_MUX_TRACE_DB={} agent-mux trace sessions",
-                                        t.issue,
-                                        store.display()
-                                    );
+                                    println!("{}", container_traces(t.issue, &store, traces_apart));
                                 }
                             }
                             Err(x) => {
@@ -5254,16 +5262,24 @@ fn cmd_update(a: &Args) -> anyhow::Result<()> {
             "role \"code\": the labels and the flow's workflows are the hub's; this repository has its two dispatchers"
         );
     }
-    let plan = admin::update_plan(
-        &tools,
-        &local,
-        admin::Skip {
+    let ask = admin::UpdateAsk {
+        skip: admin::Skip {
             config: a.flag("--skip-config"),
             files: a.flag("--skip-files"),
             labels: a.flag("--skip-labels"),
+            skill: a.flag("--skip-skill"),
         },
-        &super::init::iso_now(),
-    );
+        global: a.flag("--global"),
+        pr: pr_branch_of(a, None)?.map(|branch| admin::PrAsk {
+            branch,
+            config_in_pr: tri(a, "--config-in-pr", "--no-config-in-pr"),
+            skill_in_pr: tri(a, "--skill-in-pr", "--no-skill-in-pr"),
+        }),
+    };
+    let plan = admin::update_plan(&tools, &local, &ask, &super::init::iso_now());
+    if let Some(why) = &plan.refused {
+        anyhow::bail!("{why}");
+    }
     println!(
         "Update to spec-wave {} in {}",
         super::init::CLI_VERSION,
@@ -5288,13 +5304,53 @@ fn cmd_update(a: &Args) -> anyhow::Result<()> {
         &local,
         &plan,
         a.flag("--force-labels"),
+        &admin_scratch(),
         &mut |line| println!("  {line}"),
     )
     .map_err(|x| anyhow::anyhow!(x))?;
-    println!(
-        "Done. Commit what changed in the checkout (.spec-wave.json, .github/): nothing was pushed."
-    );
+    if plan.pr.is_some() {
+        println!(
+            "Done. Review and merge the pull request; the checkout's .github/ was not touched."
+        );
+    } else {
+        println!(
+            "Done. Commit what changed in the checkout (.spec-wave.json, .github/): nothing was pushed."
+        );
+    }
     Ok(())
+}
+
+/// The branch of an update or an uninstall by pull request: `--pr` for
+/// the default name, `--branch <name>` for another. `None`: no pull
+/// request was asked for.
+fn pr_branch_of(a: &Args, default: Option<&str>) -> anyhow::Result<Option<String>> {
+    let named = a.value("--branch");
+    if named.is_none() && !a.flag("--pr") {
+        return Ok(None);
+    }
+    match (named, default) {
+        (None, Some(d)) => Ok(Some(d.to_string())),
+        _ => super::pr_branch::resolve_branch_name(named, super::init::CLI_VERSION)
+            .map(Some)
+            .map_err(|x| anyhow::anyhow!(x)),
+    }
+}
+
+/// A pair of flags that force a decision either way.
+fn tri(a: &Args, yes: &str, no: &str) -> Option<bool> {
+    if a.flag(no) {
+        Some(false)
+    } else if a.flag(yes) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Where a pull request's temporary worktree goes: outside any
+/// repository.
+fn admin_scratch() -> PathBuf {
+    steps::scratch_dir(&crate::tracing::analysis::default_snapshot_dir()).join("admin")
 }
 
 /// `agent-mux project uninstall [--yes]` (spec §43.6): what `init` put
@@ -5311,7 +5367,11 @@ fn cmd_uninstall(a: &Args) -> anyhow::Result<()> {
             files: a.flag("--skip-files"),
             config: a.flag("--keep-config"),
         },
+        pr_branch_of(a, Some(super::pr_branch::UNINSTALL_BRANCH))?.as_deref(),
     );
+    if let Some(why) = &plan.refused {
+        anyhow::bail!("{why}");
+    }
     println!(
         "Uninstall spec-wave from {} ({})",
         if plan.repo.is_empty() {
@@ -5332,9 +5392,35 @@ fn cmd_uninstall(a: &Args) -> anyhow::Result<()> {
         println!("Nothing was removed. Run it again with --yes.");
         return Ok(());
     }
-    admin::uninstall_write(&tools, &local, &plan, &mut |line| println!("  {line}"));
+    admin::uninstall_write(&tools, &local, &plan, &admin_scratch(), &mut |line| {
+        println!("  {line}")
+    });
     println!("Done. Remember the board, if you want it gone.");
     Ok(())
+}
+
+/// What became of a container target's sessions (spec §44.4): its store
+/// is merged into this machine's, so the item's Trace tab shows them;
+/// with `--traces-apart`, or when the merge fails, it is left where the
+/// container copied it and the line says how to read it.
+fn container_traces(issue: u64, store: &Path, apart: bool) -> String {
+    let own = format!(
+        "  the sessions of #{issue} are in a trace store of their own: AGENT_MUX_TRACE_DB={} agent-mux trace ls",
+        store.display()
+    );
+    if apart {
+        return own;
+    }
+    let dest = crate::tracing::analysis::default_trace_db_path();
+    match crate::tracing::store::merge::merge_from(&dest, store) {
+        Ok(gained) => format!(
+            "  the sessions of #{issue} were added to this machine's trace store ({})",
+            crate::tracing::store::merge::summary(&gained)
+        ),
+        Err(e) => format!(
+            "  ! the sessions of #{issue} were not added to this machine's store ({e})\n{own}"
+        ),
+    }
 }
 
 /// The command line of spec-wave's own CLI: `$AGENT_MUX_SPEC_WAVE` (a

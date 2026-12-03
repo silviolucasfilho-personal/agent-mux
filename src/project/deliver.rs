@@ -353,6 +353,245 @@ pub fn read_branch_file(repo: &Path, branch: &str, path: &str) -> Result<Option<
     Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
+/// Several files changed in one commit and offered as one pull request
+/// (spec §44.1): what `project update --branch` and `project uninstall
+/// --branch` publish.
+#[derive(Debug, Clone)]
+pub struct ChangeSet<'a> {
+    /// Under [`BRANCH_PREFIX`], and never the default branch.
+    pub branch: &'a str,
+    /// Written whole: `(path, content)`.
+    pub files: &'a [(String, String)],
+    /// Removed when they are there.
+    pub removals: &'a [String],
+    pub message: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangePublished {
+    pub branch: String,
+    pub base: String,
+    /// The commit pushed; `None` when the branch already held the change.
+    pub commit: Option<String>,
+    pub pr_url: Option<String>,
+    /// Whether this call opened the pull request (one that was open is
+    /// reused).
+    pub pr_created: bool,
+    pub pr_error: Option<String>,
+}
+
+/// Whether `branch` is on the remote.
+pub fn on_remote(repo: &Path, branch: &str) -> Result<bool, String> {
+    remote_has(repo, branch)
+}
+
+/// Files of the remote's `branch`, fetched once: `None` for one that is
+/// not there.
+pub fn read_files(
+    repo: &Path,
+    branch: &str,
+    paths: &[String],
+) -> Result<Vec<Option<String>>, String> {
+    push_rules::fetch(repo, branch)?;
+    paths
+        .iter()
+        .map(|path| {
+            let spec = format!("origin/{branch}:{path}");
+            if git(repo, &["cat-file", "-e", &spec]).is_err() {
+                return Ok(None);
+            }
+            let out = Command::new("git")
+                .args(["show", &spec])
+                .current_dir(repo)
+                .output()
+                .map_err(|e| format!("cannot run git: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+        })
+        .collect()
+}
+
+fn inside(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.starts_with('/') || path.split('/').any(|p| p == "..") {
+        return Err(format!(
+            "not published: {path:?} is not a path inside the repository"
+        ));
+    }
+    Ok(())
+}
+
+/// The open pull request of `branch`, when there is one.
+fn open_pr_of(tools: &Tools, repo: &Path, branch: &str) -> Option<String> {
+    let out = Command::new(&tools.gh)
+        .args([
+            "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--limit", "1",
+        ])
+        .current_dir(repo)
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v.as_array()?
+        .first()?
+        .get("url")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Commits a change set in a temporary, detached worktree, pushes it to
+/// its branch and makes sure a pull request is open for it. The fork is
+/// the remote's default branch, or the branch itself when it is already
+/// on the remote: a second run adds a commit to the same pull request,
+/// and nothing is ever forced. The operator's checkout is not touched.
+pub fn publish_change(
+    tools: &Tools,
+    repo: &Path,
+    scratch: &Path,
+    change: &ChangeSet,
+) -> Result<ChangePublished, String> {
+    if !push_rules::has_origin(repo) {
+        return Err(format!(
+            "{} has no `origin` remote: nothing to open a pull request on",
+            repo.display()
+        ));
+    }
+    let base = push_rules::default_branch(repo)?;
+    let branch = change.branch.to_string();
+    if let Some(why) = push_rules::refuse_destination(BRANCH_PREFIX, &branch, &base) {
+        return Err(format!("not published: {why}"));
+    }
+    for (path, _) in change.files {
+        inside(path)?;
+    }
+    for path in change.removals {
+        inside(path)?;
+    }
+    let stacked = remote_has(repo, &branch)?;
+    push_rules::fetch(repo, &base)?;
+    let fork = if stacked {
+        push_rules::fetch(repo, &branch)?;
+        format!("origin/{branch}")
+    } else {
+        format!("origin/{base}")
+    };
+    std::fs::create_dir_all(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    let wt: PathBuf = scratch.join(format!("change-{}", super::now_ns()));
+    let wt_str = wt.to_string_lossy().into_owned();
+    git(repo, &["worktree", "add", "--detach", &wt_str, &fork])?;
+    let pushed = (|| -> Result<Option<String>, String> {
+        for (path, content) in change.files {
+            let file = wt.join(path);
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(&file, content).map_err(|e| format!("{}: {e}", file.display()))?;
+            git(&wt, &["add", "--", path])?;
+        }
+        for path in change.removals {
+            git(&wt, &["rm", "-q", "--ignore-unmatch", "--", path])?;
+        }
+        if git(&wt, &["status", "--porcelain"])?.is_empty() {
+            return Ok(None);
+        }
+        git(
+            &wt,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-m",
+                change.message,
+            ],
+        )?;
+        let sha = git(&wt, &["rev-parse", "HEAD"])?;
+        git(
+            &wt,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "push.followTags=false",
+                "push",
+                "--no-tags",
+                "origin",
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        )?;
+        Ok(Some(sha))
+    })();
+    let ahead = git(
+        &wt,
+        &["rev-list", "--count", &format!("origin/{base}..HEAD")],
+    )
+    .ok()
+    .and_then(|n| n.trim().parse::<u64>().ok())
+    .unwrap_or(0);
+    let _ = git(repo, &["worktree", "remove", "--force", &wt_str]);
+    let _ = git(repo, &["worktree", "prune"]);
+    let commit = pushed?;
+    let mut done = ChangePublished {
+        branch: branch.clone(),
+        base: base.clone(),
+        commit,
+        pr_url: None,
+        pr_created: false,
+        pr_error: None,
+    };
+    if let Some(url) = open_pr_of(tools, repo, &branch) {
+        done.pr_url = Some(url);
+        return Ok(done);
+    }
+    // nothing beyond the base: there is nothing to review
+    if ahead == 0 {
+        return Ok(done);
+    }
+    let pr = Command::new(&tools.gh)
+        .args([
+            "pr",
+            "create",
+            "--base",
+            &base,
+            "--head",
+            &branch,
+            "--title",
+            change.title,
+            "--body",
+            change.body,
+        ])
+        .current_dir(repo)
+        .env("GH_PROMPT_DISABLED", "1")
+        .output();
+    match pr {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            match text
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| l.starts_with("http"))
+            {
+                Some(url) => {
+                    done.pr_url = Some(url.to_string());
+                    done.pr_created = true;
+                }
+                None => {
+                    done.pr_error = Some(format!("gh pr create answered no URL: {}", text.trim()))
+                }
+            }
+        }
+        Ok(out) => done.pr_error = Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(e) => done.pr_error = Some(format!("cannot run gh pr create: {e}")),
+    }
+    Ok(done)
+}
+
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
@@ -554,5 +793,81 @@ pub(crate) mod tests {
             read_base_file(&hub, "README.md").unwrap().as_deref(),
             Some("hub\n")
         );
+    }
+
+    #[test]
+    fn a_change_set_is_one_commit_and_a_second_run_stacks_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let hub = repo(&root);
+        let origin = root.join("origin.git");
+        let tools = fake_gh(&root);
+        let files = vec![(".github/workflows/a.yml".to_string(), "a: 1\n".to_string())];
+        let removals = vec!["README.md".to_string(), "never-there.md".to_string()];
+        let change = ChangeSet {
+            branch: "spec-wave/update-v1",
+            files: &files,
+            removals: &removals,
+            message: "chore: one\n",
+            title: "T",
+            body: "B",
+        };
+        let done = publish_change(&tools, &hub, &root.join("s"), &change).unwrap();
+        assert!(done.commit.is_some() && done.pr_created, "{done:?}");
+        assert_eq!(done.base, "main");
+        assert_eq!(
+            git(
+                &origin,
+                &["rev-list", "--count", "main..spec-wave/update-v1"]
+            )
+            .unwrap(),
+            "1"
+        );
+        let tree = git(
+            &origin,
+            &["ls-tree", "-r", "--name-only", "spec-wave/update-v1"],
+        )
+        .unwrap();
+        assert_eq!(tree, ".github/workflows/a.yml");
+        // the checkout was not touched
+        assert!(hub.join("README.md").is_file());
+        assert!(!hub.join(".github").exists());
+        assert_eq!(
+            read_files(
+                &hub,
+                "spec-wave/update-v1",
+                &files.iter().map(|f| f.0.clone()).collect::<Vec<_>>()
+            )
+            .unwrap(),
+            vec![Some("a: 1\n".to_string())]
+        );
+
+        // the same change again: no commit
+        let again = publish_change(&tools, &hub, &root.join("s"), &change).unwrap();
+        assert_eq!(again.commit, None);
+        // another content: a second commit on the same branch, nothing forced
+        let files = vec![(".github/workflows/a.yml".to_string(), "a: 2\n".to_string())];
+        let change = ChangeSet {
+            files: &files,
+            ..change
+        };
+        publish_change(&tools, &hub, &root.join("s"), &change).unwrap();
+        assert_eq!(
+            git(
+                &origin,
+                &["rev-list", "--count", "main..spec-wave/update-v1"]
+            )
+            .unwrap(),
+            "2"
+        );
+        // the default branch and a branch outside the prefix are refused
+        for bad in ["main", "update"] {
+            let c = ChangeSet {
+                branch: bad,
+                ..change.clone()
+            };
+            assert!(publish_change(&tools, &hub, &root.join("s"), &c).is_err());
+        }
+        assert_eq!(git(&origin, &["rev-list", "--count", "main"]).unwrap(), "1");
     }
 }

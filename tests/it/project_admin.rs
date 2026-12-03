@@ -104,6 +104,8 @@ case "$*" in
   "variable delete SPEC_WAVE_EXECUTION -R acme/hub")
     if [ -f "$d/var-forbidden" ]; then echo "HTTP 403: Resource not accessible" >&2; exit 1; fi
     rm -f "$d/var" ;;
+  "pr list"*) if [ -f "$d/pr-open" ]; then echo '[{{"url":"https://github.com/acme/hub/pull/12"}}]'; else echo '[]'; fi ;;
+  "pr create"*) touch "$d/pr-open"; echo 'https://github.com/acme/hub/pull/12' ;;
   "label list"*) cat "$d/labels.json" ;;
   "label create"*|"label edit"*|"label delete"*) echo ok ;;
   "issue list -R acme/hub --label spec-wave:in-use "*) echo '[{{"number":4}},{{"number":9}}]' ;;
@@ -579,4 +581,283 @@ fn uninstall_removes_the_labels_the_files_and_the_file_only_on_yes() {
     );
     assert!(!f.repo.join(".spec-wave.json").exists());
     assert!(!calls(&f).iter().any(|c| c.contains("deleteProjectV2")));
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Makes the fixture's folder a clone of a bare `origin` whose `main`
+/// holds what is in it now.
+fn with_origin(f: &Fx) -> PathBuf {
+    let origin = f.root.join("origin.git");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "-b", "main", "."]);
+    git(&f.repo, &["init", "-q", "-b", "main", "."]);
+    for (k, v) in [("user.email", "t@example.com"), ("user.name", "T")] {
+        git(&f.repo, &["config", k, v]);
+    }
+    git(
+        &f.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-q", "-m", "first"]);
+    git(&f.repo, &["push", "-q", "origin", "HEAD:main"]);
+    git(&f.repo, &["fetch", "-q", "origin"]);
+    origin
+}
+
+#[test]
+fn update_by_pull_request_sends_one_commit_and_leaves_the_checkout() {
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join(".github/workflows")).unwrap();
+    std::fs::write(f.repo.join(".github/workflows/qa.yml"), "name: old\n").unwrap();
+    // the base versions Claude's copy of the skill and the shared file
+    std::fs::create_dir_all(f.repo.join(".claude/skills/spec-wave")).unwrap();
+    std::fs::write(f.repo.join(".claude/skills/spec-wave/SKILL.md"), "old\n").unwrap();
+    std::fs::write(f.repo.join("AGENTS.md"), "# Projeto\n").unwrap();
+    let origin = with_origin(&f);
+    // Cursor is in use here and its rule is nobody's to version; the
+    // shared file has an edit that was never committed
+    std::fs::create_dir_all(f.repo.join(".cursor")).unwrap();
+    std::fs::write(f.repo.join("AGENTS.md"), "# Projeto\n\nrascunho local\n").unwrap();
+
+    let (code, out) = run(&f, &["update", "--branch", "a b"]);
+    assert_ne!(code, Some(0), "{out}");
+    assert!(out.contains("is not a branch name"), "{out}");
+    let (code, out) = run(&f, &["update", "--branch", "main", "--yes"]);
+    assert_ne!(code, Some(0), "{out}");
+    assert!(out.contains("default branch"), "{out}");
+    assert!(writes(&f).is_empty(), "a refusal writes nothing");
+
+    let (code, out) = run(&f, &["update", "--pr"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("Pull request (spec-wave/update-v1.7.6 → main):"),
+        "{out}"
+    );
+    for line in [
+        "send      .github/workflows/qa.yml (desatualizado)",
+        "send      .github/workflows/generate-spec.yml (ausente)",
+        "send      .claude/skills/spec-wave/SKILL.md (versionada na base e divergente do local — skill Claude Code)",
+        "send      AGENTS.md (versionada na base e divergente do local — skill AGENTS.md (genérico))",
+        "send      .spec-wave.json (versionado na base e divergente do local)",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+    // Cursor's rule is written here and is not one of the files sent
+    assert!(
+        out.contains(".cursor/rules/spec-wave.mdc (absent)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("send      .cursor"), "{out}");
+    assert!(out.contains("Nothing was written"), "{out}");
+    assert_eq!(git(&origin, &["branch", "--list"]).lines().count(), 1);
+    assert_eq!(file(&f), OLD_FILE);
+    assert!(writes(&f).is_empty());
+
+    let (code, out) = run(&f, &["update", "--pr", "--yes"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("pull request opened: https://github.com/acme/hub/pull/12"),
+        "{out}"
+    );
+    let branch = "spec-wave/update-v1.7.6";
+    assert_eq!(
+        git(
+            &origin,
+            &["rev-list", "--count", &format!("main..{branch}")]
+        ),
+        "1"
+    );
+    assert_eq!(git(&origin, &["rev-list", "--count", "main"]), "1");
+    let show = |path: &str| git(&origin, &["show", &format!("{branch}:{path}")]);
+    assert!(show(".github/workflows/qa.yml").starts_with("name: QA"));
+    assert!(show(".claude/skills/spec-wave/SKILL.md").contains("**spec-wave skill v1.7.6**"));
+    // the block went into what the base has, not into the local draft
+    let shared = show("AGENTS.md");
+    assert!(
+        shared.starts_with("# Projeto\n\n<!-- spec-wave:start -->"),
+        "{shared}"
+    );
+    assert!(!shared.contains("rascunho local"));
+    let local = std::fs::read_to_string(f.repo.join("AGENTS.md")).unwrap();
+    assert!(local.contains("rascunho local") && local.contains("<!-- spec-wave:start -->"));
+    // Cursor's rule was written here and is not in the commit
+    assert!(f.repo.join(".cursor/rules/spec-wave.mdc").is_file());
+    assert!(
+        !git(&origin, &["ls-tree", "-r", "--name-only", branch]).contains(".cursor"),
+        "an unversioned copy stays local"
+    );
+    // the checkout's workflow is as it was; the file is the commit's
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join(".github/workflows/qa.yml")).unwrap(),
+        "name: old\n"
+    );
+    assert_eq!(format!("{}\n", show(".spec-wave.json")), file(&f));
+    assert!(file(&f).contains("\"version\": \"1.7.6\""));
+    assert!(
+        out.contains("git switch main && git checkout -- .spec-wave.json")
+            || out.contains("before `git pull`"),
+        "{out}"
+    );
+    let message = git(&origin, &["log", "-1", "--format=%B", branch]);
+    assert!(
+        message.starts_with("chore(spec-wave): atualiza arquivos do repo para v1.7.6\n\n- "),
+        "{message}"
+    );
+    assert!(message.contains("- .spec-wave.json (versionado na base e divergente do local)"));
+    let create = calls(&f)
+        .into_iter()
+        .find(|c| c.starts_with("pr create"))
+        .expect("a pull request was opened");
+    assert!(
+        create.contains("--base main --head spec-wave/update-v1.7.6"),
+        "{create}"
+    );
+    assert!(!create.contains("--draft"));
+    assert!(
+        create.contains("## Labels — JÁ aplicadas em `main`, fora deste PR"),
+        "{create}"
+    );
+    assert!(
+        create.contains(
+            "Incluída neste PR, nos arquivos listados acima: `Claude Code`, `AGENTS.md (genérico)`"
+        ),
+        "{create}"
+    );
+    assert!(
+        create.contains("Atualizada só na máquina local: `Cursor`"),
+        "{create}"
+    );
+
+    // again: the branch holds it, the pull request is open, nothing is forced
+    let (code, out) = run(&f, &["update", "--pr", "--skip-labels", "--yes"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("already holds these changes: no new commit"),
+        "{out}"
+    );
+    assert!(out.contains("pull request already open"), "{out}");
+    assert_eq!(
+        git(
+            &origin,
+            &["rev-list", "--count", &format!("main..{branch}")]
+        ),
+        "1"
+    );
+    assert_eq!(
+        calls(&f)
+            .iter()
+            .filter(|c| c.starts_with("pr create"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn update_refreshes_the_skill_copies_of_the_agents_in_use() {
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join(".claude")).unwrap();
+    std::fs::create_dir_all(f.repo.join(".agents")).unwrap();
+    let args = ["update", "--skip-config", "--skip-files", "--skip-labels"];
+    let (code, out) = run(&f, &args);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("spec-wave's skill, on this machine:"), "{out}");
+    assert!(
+        out.contains(".claude/skills/spec-wave/SKILL.md (absent)"),
+        "{out}"
+    );
+    assert!(out.contains(".agents/skills (absent)"), "{out}");
+    assert!(!f.repo.join(".claude/skills").exists());
+
+    let (code, out) = run(&f, &[&args[..], &["--yes"]].concat());
+    assert_eq!(code, Some(0), "{out}");
+    let copy = std::fs::read_to_string(f.repo.join(".claude/skills/spec-wave/SKILL.md")).unwrap();
+    assert!(copy.starts_with("---\nname: spec-wave\n"));
+    assert!(copy.contains("Bash(npx @spec-wave/cli@1 *)") && !copy.contains("cli@latest"));
+    assert!(f.repo.join(".agents/skills/spec/SKILL.md").is_file());
+    assert!(
+        f.repo
+            .join(".agents/skills/plan/reference/tech-context.md")
+            .is_file()
+    );
+    assert!(calls(&f).is_empty(), "the skill is a local matter");
+
+    let (code, out) = run(&f, &args);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("Everything is up to date"), "{out}");
+    // without it: --skip-skill leaves an old copy alone
+    std::fs::write(f.repo.join(".claude/skills/spec-wave/SKILL.md"), "old\n").unwrap();
+    let (_, out) = run(&f, &[&args[..], &["--skip-skill", "--yes"]].concat());
+    assert!(out.contains("Everything is up to date"), "{out}");
+}
+
+#[test]
+fn uninstall_by_pull_request_removes_the_files_on_the_base_not_in_the_checkout() {
+    let f = fx();
+    let (code, out) = run(&f, &["files", "--workflows", "--yes"]);
+    assert_eq!(code, Some(0), "{out}");
+    std::fs::create_dir_all(f.repo.join(".github/config")).unwrap();
+    std::fs::write(
+        f.repo.join(".github/config/tech_context.yml"),
+        "stack: ours\n",
+    )
+    .unwrap();
+    let origin = with_origin(&f);
+    let args = ["uninstall", "--pr", "--skip-labels", "--keep-config"];
+
+    let (code, out) = run(&f, &args);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("Pull request (spec-wave/uninstall → main):"),
+        "{out}"
+    );
+    assert!(out.contains("remove    .github/workflows/qa.yml"), "{out}");
+    assert!(!out.contains("Files, in the checkout"), "{out}");
+    assert!(out.contains("Nothing was removed"), "{out}");
+    assert_eq!(git(&origin, &["branch", "--list"]).lines().count(), 1);
+
+    let (code, out) = run(&f, &[&args[..], &["--yes"]].concat());
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("pull request opened: https://github.com/acme/hub/pull/12"),
+        "{out}"
+    );
+    let tree = git(
+        &origin,
+        &["ls-tree", "-r", "--name-only", "spec-wave/uninstall"],
+    );
+    assert_eq!(
+        tree.lines().collect::<Vec<_>>(),
+        vec![".github/config/tech_context.yml", ".spec-wave.json"],
+        "the team's file and the file itself stay"
+    );
+    assert_eq!(git(&origin, &["rev-list", "--count", "main"]), "1");
+    // the checkout keeps its files until the merge is pulled
+    assert!(f.repo.join(".github/workflows/qa.yml").is_file());
+    assert!(f.repo.join(".spec-wave.json").is_file());
+    let create = calls(&f)
+        .into_iter()
+        .find(|c| c.starts_with("pr create"))
+        .unwrap();
+    assert!(
+        create.contains("chore(spec-wave): remove os arquivos do fluxo"),
+        "{create}"
+    );
+    assert!(
+        writes(&f).is_empty(),
+        "no label and no variable was touched"
+    );
 }
