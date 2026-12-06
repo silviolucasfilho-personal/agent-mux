@@ -315,7 +315,7 @@ What stops a build before it starts, each with its reason:
 - **A Task whose Story is in code review**: the Story's pull request carries it.
 - **A Feature whose stack cannot be planned**: its pending Stories depend on each other in a cycle, or one has no Task.
 
-Where the code goes: the repository of the item's `repo:<slug>` label, found as spec-wave finds it (a `dirs` entry in the hub's `.spec-wave/workspace.json`, the folder beside the hub, then `.spec-wave/repos/<slug>` in the hub). An item with no label is built in the hub. The folder must be a checkout of that repository. A Story with several labels is built one repository at a time (below); a Bug or a Task with several is not built yet.
+Where the code goes: the repository of the item's `repo:<slug>` label, found as spec-wave finds it (a `dirs` entry in the hub's `.spec-wave/workspace.json`, the folder beside the hub, then `.spec-wave/repos/<slug>` in the hub). An item with no label is built in the hub. The folder must be a checkout of that repository. A Story, a Bug or a Task with several labels is built one repository at a time (below).
 
 Commits carry spec-wave's trailers (`Spec-Wave-Story: #n`, `Spec-Wave-Tasks: #a, #b`), which its `merge` reads. The session is asked for them; when no commit has them, agent-mux adds one empty commit that does.
 
