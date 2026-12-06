@@ -6,25 +6,35 @@
 //! `AGENT_MUX_PTY_LOG=<dir>` makes every session write
 //! `<dir>/<time>-<profile>-<id>.ptylog`: the raw output bytes as agent-mux
 //! read them, and every resize, each with the time since the session
-//! started. What is typed into the session is not recorded; everything
-//! the program shows is. `agent-mux pty replay <file>` feeds a recording
-//! through agent-mux's emulator and prints the screen; `--raw` writes the
-//! bytes alone, to play in a real terminal of the same size.
+//! started. What is typed into the session is recorded only when
+//! `AGENT_MUX_PTY_LOG_INPUT=1` is set too (it would hold passwords typed
+//! into a session): every byte agent-mux wrote to the program, keys,
+//! pastes and terminal replies alike, as `I` records, for finding out
+//! what a key reached the program as. `agent-mux pty replay <file>` feeds
+//! a recording through agent-mux's emulator and prints the screen
+//! (input does not change it); `--list` shows each input escaped; `--raw`
+//! writes the output bytes alone, to play in a real terminal of the same
+//! size.
 //!
 //! The file is `agent-mux-ptylog 1\n`, then records:
-//! `R <micros> <rows> <cols>\n` and `O <micros> <len>\n<len bytes>`.
+//! `R <micros> <rows> <cols>\n`, `O <micros> <len>\n<len bytes>` and
+//! `I <micros> <len>\n<len bytes>`.
 
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const ENV: &str = "AGENT_MUX_PTY_LOG";
+/// Records what is typed into the session as well (`1`).
+pub const INPUT_ENV: &str = "AGENT_MUX_PTY_LOG_INPUT";
 const MAGIC: &str = "agent-mux-ptylog 1";
 
 pub struct Recorder {
     file: std::fs::File,
     start: Instant,
     pub path: PathBuf,
+    /// Whether `input` writes anything.
+    pub with_input: bool,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -41,7 +51,9 @@ impl Recorder {
     /// a session).
     pub fn from_env(profile: &str, id: usize, rows: u16, cols: u16) -> Option<Recorder> {
         let dir = std::env::var_os(ENV).filter(|v| !v.is_empty())?;
-        Recorder::open_in(Path::new(&dir), profile, id, rows, cols).ok()
+        let mut r = Recorder::open_in(Path::new(&dir), profile, id, rows, cols).ok()?;
+        r.with_input = std::env::var(INPUT_ENV).is_ok_and(|v| v == "1");
+        Some(r)
     }
 
     pub fn open_in(
@@ -73,6 +85,7 @@ impl Recorder {
             file,
             start: Instant::now(),
             path,
+            with_input: false,
         };
         r.resize(rows, cols);
         Ok(r)
@@ -89,6 +102,16 @@ impl Recorder {
         let _ = self.file.write_all(&rec);
     }
 
+    /// Bytes agent-mux wrote to the program, when input is recorded.
+    pub fn input(&mut self, bytes: &[u8]) {
+        if !self.with_input {
+            return;
+        }
+        let mut rec = format!("I {} {}\n", self.micros(), bytes.len()).into_bytes();
+        rec.extend_from_slice(bytes);
+        let _ = self.file.write_all(&rec);
+    }
+
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let _ = self
             .file
@@ -101,6 +124,16 @@ impl Recorder {
 pub enum Record {
     Output { micros: u128, bytes: Vec<u8> },
     Resize { micros: u128, rows: u16, cols: u16 },
+    Input { micros: u128, bytes: Vec<u8> },
+}
+
+/// Bytes as text, control bytes and non-ASCII escaped (`\x03`, `\x1b`).
+pub fn escaped(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .flat_map(|b| std::ascii::escape_default(*b))
+        .map(char::from)
+        .collect()
 }
 
 /// The records of a recording, in order. A file cut short (agent-mux
@@ -127,14 +160,16 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Record>> {
                 rows: rows.parse()?,
                 cols: cols.parse()?,
             }),
-            ["O", t, len] => {
+            [kind @ ("O" | "I"), t, len] => {
                 let mut bytes = vec![0; len.parse()?];
                 if r.read_exact(&mut bytes).is_err() {
                     break;
                 }
-                out.push(Record::Output {
-                    micros: t.parse()?,
-                    bytes,
+                let micros = t.parse()?;
+                out.push(if *kind == "O" {
+                    Record::Output { micros, bytes }
+                } else {
+                    Record::Input { micros, bytes }
                 });
             }
             _ => break,
@@ -158,6 +193,7 @@ pub fn replay(records: &[Record], until: Option<usize>) -> vt100::Parser {
         match r {
             Record::Output { bytes, .. } => p.process(bytes),
             Record::Resize { rows, cols, .. } => p.screen_mut().set_size(*rows, *cols),
+            Record::Input { .. } => {}
         }
     }
     p
@@ -167,7 +203,8 @@ pub const USAGE: &str = "agent-mux pty replay <file> [--until N] [--list] [--raw
 
   Replays a recording made with AGENT_MUX_PTY_LOG=<dir> through agent-mux's
   terminal emulator and prints the screen at the end (or after record N).
-  --list   one line per record: number, time, output size or new size
+  --list   one line per record: number, time, output size or new size, and
+           what was typed, escaped (recorded with AGENT_MUX_PTY_LOG_INPUT=1)
   --raw    the output bytes alone, to play in a real terminal of the size
            the recording starts with (`--list` shows it)";
 
@@ -213,6 +250,14 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                         "{:>6} {:>10.3}s size {rows}x{cols}",
                         i + 1,
                         *micros as f64 / 1e6
+                    )
+                }
+                Record::Input { micros, bytes } => {
+                    println!(
+                        "{:>6} {:>10.3}s in  {}",
+                        i + 1,
+                        *micros as f64 / 1e6,
+                        escaped(bytes)
                     )
                 }
             }
@@ -274,6 +319,21 @@ mod tests {
         assert!(screen.screen().contents().contains("wide"));
         let early = replay(&recs, Some(2));
         assert_eq!(early.screen().contents(), "hello");
+    }
+
+    #[test]
+    fn input_is_recorded_only_when_asked_and_never_reaches_the_screen() {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = Recorder::open_in(d.path(), "p", 1, 2, 10).unwrap();
+        r.input(b"secret");
+        r.output(b"shown");
+        r.with_input = true;
+        r.input(b"\x03c\x1b[99;5u");
+        let recs = read(&r.path).unwrap();
+        assert_eq!(recs.len(), 3, "{recs:?}");
+        assert!(matches!(&recs[2], Record::Input { bytes, .. } if bytes == b"\x03c\x1b[99;5u"));
+        assert_eq!(escaped(b"\x03c\x1b[99;5u"), "\\x03c\\x1b[99;5u");
+        assert_eq!(replay(&recs, None).screen().contents(), "shown");
     }
 
     #[test]

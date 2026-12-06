@@ -454,6 +454,9 @@ impl Session {
                 // formatted segment), and ConPTY's handshake reader does
                 // not tolerate a split escape sequence -- it just hangs
                 // forever.
+                if let Some(log) = self.ptylog.as_mut() {
+                    log.input(reply.as_bytes());
+                }
                 let _ = self.writer.write_all(reply.as_bytes());
             }
             let _ = self.writer.flush();
@@ -461,6 +464,9 @@ impl Session {
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(log) = self.ptylog.as_mut() {
+            log.input(bytes);
+        }
         self.writer.write_all(bytes)?;
         self.writer.flush()
     }
