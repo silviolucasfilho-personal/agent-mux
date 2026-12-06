@@ -131,7 +131,8 @@ pub enum Chord {
     NextSession,
     /// `⌘F` / `Ctrl+Shift+F`: search the pane's scrollback.
     Find,
-    /// `Ctrl+Shift+C`: copy the selection (`⌘C` is the host's).
+    /// `⌘C` / `Ctrl+Shift+C`: copy agent-mux's selection (the host copies
+    /// its own first; `⌘C` reaches us only when it had none).
     Copy,
     /// `Ctrl+Shift+V`: paste into the pane (`⌘V` is the host's).
     Paste,
@@ -266,7 +267,9 @@ pub fn chord(key: &KeyEvent) -> Option<Chord> {
         KeyCode::Char(c) if app && letter(c, 'b') => Chord::ToggleSidebar,
         KeyCode::Char(c) if app && letter(c, 'f') => Chord::Find,
         KeyCode::Char(c) if app && letter(c, 'i') => Chord::Traces,
-        KeyCode::Char(c) if ctrl && shift && letter(c, 'c') => Chord::Copy,
+        // ⌘C reaches us only when the host terminal had nothing of its own
+        // to copy (agent-mux holds the mouse, so its selection is ours)
+        KeyCode::Char(c) if (sup || (ctrl && shift)) && letter(c, 'c') => Chord::Copy,
         KeyCode::Char(c) if ctrl && shift && letter(c, 'v') => Chord::Paste,
         KeyCode::Char(c) if ctrl && shift && letter(c, 'q') => Chord::Quit,
         KeyCode::Char('/') | KeyCode::Char('?') if app => Chord::Help,
@@ -621,8 +624,13 @@ mod tests {
         assert_eq!(chord(&k(KeyCode::Char('e'), KeyModifiers::NONE)), None);
         assert_eq!(chord(&k(KeyCode::Esc, KeyModifiers::NONE)), None);
         assert_eq!(chord(&k(KeyCode::Up, KeyModifiers::NONE)), None);
-        // ⌘C/⌘V are the host's; only Ctrl+Shift copies and pastes here
-        assert_eq!(chord(&k(KeyCode::Char('c'), KeyModifiers::SUPER)), None);
+        // ⌘C arrives only when the host had no selection: ours is copied;
+        // ⌘V is the host's (it pastes before we see the key)
+        assert_eq!(
+            chord(&k(KeyCode::Char('c'), KeyModifiers::SUPER)),
+            Some(Chord::Copy)
+        );
+        assert_eq!(chord(&k(KeyCode::Char('v'), KeyModifiers::SUPER)), None);
         assert_eq!(chord(&k(KeyCode::Char('C'), cs)), Some(Chord::Copy));
     }
 

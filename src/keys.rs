@@ -51,6 +51,11 @@ pub fn encode_key_with_mode(key: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>>
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let mut buf: Vec<u8> = Vec::new();
     match key.code {
+        // ⌘ with a character: only the kitty protocol reports it (Ghostty
+        // sends ⌘C when it has no selection of its own to copy). A terminal
+        // sends nothing for a ⌘ key it does not use, and neither do we:
+        // dropping the modifier would type the bare letter.
+        KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::SUPER) => return None,
         KeyCode::Char(c) => {
             // Meta/Option characters use the traditional ESC prefix. Arrow
             // keys use xterm's CSI modifier parameter below instead.
@@ -273,6 +278,20 @@ mod tests {
         assert_eq!(encode_key(&ctrl('c')), Some(vec![0x03]));
         assert_eq!(encode_key(&ctrl('q')), Some(vec![0x11]));
         assert_eq!(encode_key(&ctrl('A')), Some(vec![0x01])); // case-insensitive
+    }
+
+    #[test]
+    fn a_cmd_letter_never_types_the_letter() {
+        // Ghostty, under the kitty protocol, sends ⌘C when it has no
+        // selection: it used to reach the harness as a plain `c`
+        for m in [
+            KeyModifiers::SUPER,
+            KeyModifiers::SUPER | KeyModifiers::SHIFT,
+            KeyModifiers::SUPER | KeyModifiers::CONTROL,
+        ] {
+            assert_eq!(encode_key(&KeyEvent::new(KeyCode::Char('c'), m)), None);
+        }
+        assert_eq!(encode_key(&key(KeyCode::Char('c'))), Some(b"c".to_vec()));
     }
 
     #[test]
