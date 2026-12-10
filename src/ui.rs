@@ -2484,10 +2484,39 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
+/// The rows the dialog's environment section takes.
+const ENV_ROWS: u16 = 5;
+
+/// The names a session of `profile` gets from the saved tables, by where
+/// they come from; never their values.
+fn saved_env_summary(saved: &crate::session_env::SavedEnv, profile: &str) -> String {
+    let own = saved.profiles.get(profile).cloned().unwrap_or_default();
+    let all: Vec<&str> = saved
+        .all
+        .keys()
+        .filter(|k| !own.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    let mut parts = Vec::new();
+    if !all.is_empty() {
+        parts.push(format!("{} (all)", all.join(", ")));
+    }
+    if !own.is_empty() {
+        let names: Vec<&str> = own.keys().map(String::as_str).collect();
+        parts.push(format!("{} ({profile})", names.join(", ")));
+    }
+    if parts.is_empty() {
+        "(none)".into()
+    } else {
+        truncate_chars(&parts.join(" · "), 50)
+    }
+}
+
 fn draw_new_session_dialog(f: &mut Frame, dialog: &DialogState, app: &App) {
     let width = 72.min(f.area().width.saturating_sub(4)).max(40);
     // the launch options add six rows when the profile runs a known CLI
     let options_rows = if dialog.harness.is_some() { 6 } else { 0 }
+        + ENV_ROWS
         + if dialog.fields().contains(&DialogField::MaxCost) {
             4
         } else {
@@ -2533,6 +2562,7 @@ fn draw_new_session_dialog(f: &mut Frame, dialog: &DialogState, app: &App) {
     let fixed_rows = app.profiles.len()
         + 12
         + if dialog.harness.is_some() { 6 } else { 0 }
+        + usize::from(ENV_ROWS)
         + if dialog.fields().contains(&DialogField::MaxCost) {
             4
         } else {
@@ -2707,6 +2737,58 @@ fn draw_new_session_dialog(f: &mut Frame, dialog: &DialogState, app: &App) {
                 },
                 dim,
             ),
+        ]));
+    }
+
+    // The session's environment, and whether it is saved for later ones
+    {
+        let focused = |f: DialogField| {
+            if dialog.field == f {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            }
+        };
+        let dim = Style::default().fg(Color::DarkGray);
+        let profile = app
+            .profiles
+            .get(dialog.profile_idx)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("── environment ──", dim));
+        let (env, env_style) = if dialog.env.is_empty() {
+            (
+                "(none)".to_string(),
+                focused(DialogField::Env).fg(Color::DarkGray),
+            )
+        } else {
+            (
+                truncate_chars(&dialog.env, 44),
+                focused(DialogField::Env).fg(Color::Yellow),
+            )
+        };
+        lines.push(Line::from(vec![
+            Span::raw("Variables:        "),
+            Span::styled(env, env_style),
+            Span::styled(" (NAME=VALUE ...)", dim),
+        ]));
+        let remember = match dialog.remember_env {
+            crate::app::RememberEnv::No => "[This session]".to_string(),
+            crate::app::RememberEnv::All => "[Every session]".to_string(),
+            crate::app::RememberEnv::Profile => format!("[Every {profile} session]"),
+        };
+        lines.push(Line::from(vec![
+            Span::raw("Remember:         "),
+            Span::styled(
+                remember,
+                focused(DialogField::RememberEnv).fg(Color::Yellow),
+            ),
+            Span::styled(" (Space to change)", dim),
+        ]));
+        lines.push(Line::from(vec![
+            Span::raw("Saved:            "),
+            Span::styled(saved_env_summary(&dialog.saved_env, &profile), dim),
         ]));
     }
 

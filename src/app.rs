@@ -976,6 +976,36 @@ pub enum DialogField {
     MaxCost,
     /// Budget guard: refuse tool calls past this many turns; blank = none.
     MaxTurns,
+    /// `NAME=VALUE` assignments for this session's environment.
+    Env,
+    /// Whether those variables are saved for later sessions too.
+    RememberEnv,
+}
+
+/// Where the dialog's variables are saved, besides this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RememberEnv {
+    /// This session only.
+    #[default]
+    No,
+    /// Every session from now on (`[env]`).
+    All,
+    /// The sessions of the chosen profile (`[profile_env."<name>"]`).
+    Profile,
+}
+
+impl RememberEnv {
+    pub fn next(self) -> Self {
+        match self {
+            RememberEnv::No => RememberEnv::All,
+            RememberEnv::All => RememberEnv::Profile,
+            RememberEnv::Profile => RememberEnv::No,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        self.next().next()
+    }
 }
 
 #[derive(Debug)]
@@ -1078,6 +1108,11 @@ pub struct DialogState {
     /// Budget guard for this launch, as typed; blank = no limit.
     pub max_cost: String,
     pub max_turns: String,
+    /// The Environment field as typed (`session_env::parse_assignments`).
+    pub env: String,
+    pub remember_env: RememberEnv,
+    /// What is saved already, shown under the field by name.
+    pub saved_env: crate::session_env::SavedEnv,
     /// An agent the session runs as (`Enter` on a task agent): its
     /// persona flags join the command line and its task is the opening
     /// message.
@@ -1102,6 +1137,8 @@ pub struct DialogLaunch {
     /// Variables the launch sets in the session's environment (an
     /// agent's OpenCode fragment).
     env: Vec<(String, String)>,
+    /// The variables typed in the dialog's Environment field.
+    launch_env: crate::session_env::Vars,
 }
 
 impl DialogState {
@@ -1161,7 +1198,21 @@ impl DialogState {
                 .and_then(|t| t.max_turns)
                 .map(|n| n.to_string())
                 .unwrap_or_default(),
+            env: String::new(),
+            remember_env: RememberEnv::No,
+            saved_env: Default::default(),
         }
+    }
+
+    /// The variables already saved, to list under the Environment field.
+    pub fn with_saved_env(mut self, saved: crate::session_env::SavedEnv) -> Self {
+        self.saved_env = saved;
+        self
+    }
+
+    /// The Environment field read, or why it cannot be.
+    pub fn launch_env(&self) -> Result<crate::session_env::Vars, String> {
+        crate::session_env::parse_assignments(&self.env).map_err(|e| format!("environment: {e}"))
     }
 
     /// The guard fields show where the CLI's PreToolUse hook can refuse a
@@ -1216,6 +1267,7 @@ impl DialogState {
                 DialogField::OneShot,
             ]);
         }
+        fields.extend([DialogField::Env, DialogField::RememberEnv]);
         if self.guard_available() {
             fields.extend([DialogField::MaxCost, DialogField::MaxTurns]);
         }
@@ -1487,6 +1539,20 @@ impl DialogState {
                 KeyCode::Backspace => {
                     self.max_turns.pop();
                 }
+                _ => {}
+            },
+            DialogField::Env => match key.code {
+                KeyCode::Enter => return DialogResult::Submit,
+                KeyCode::Char(c) => self.env.push(c),
+                KeyCode::Backspace => {
+                    self.env.pop();
+                }
+                _ => {}
+            },
+            DialogField::RememberEnv => match key.code {
+                KeyCode::Enter => return DialogResult::Submit,
+                KeyCode::Char(' ') | KeyCode::Right => self.remember_env = self.remember_env.next(),
+                KeyCode::Left => self.remember_env = self.remember_env.prev(),
                 _ => {}
             },
             DialogField::ContentMode => match key.code {
@@ -2690,6 +2756,15 @@ pub struct App {
     /// dialog's launch, taken by the spawn, which records it on the
     /// launch row (`metadata.agent`).
     pub(crate) launch_agent: Option<String>,
+    /// Variables the next launch alone sets (the New session dialog's
+    /// Environment, or a restored session's): taken by the spawn.
+    pub(crate) launch_env: crate::session_env::Vars,
+    /// The `profiles.toml` whose `[env]` tables every spawn reads
+    /// (`session_env`); `None` uses `saved_env` (tests, a headless app
+    /// without a file).
+    pub session_env_file: Option<std::path::PathBuf>,
+    /// The saved variables when there is no file to read them from.
+    pub saved_env: crate::session_env::SavedEnv,
     /// The work item this process runs a Project step for
     /// (`project::cli::run_flow_in`): every workflow session it starts
     /// records it on its launch row (`metadata.project`).
@@ -3010,6 +3085,9 @@ impl App {
             closing_sessions: std::collections::HashSet::new(),
             notice: None,
             launch_agent: None,
+            launch_env: Default::default(),
+            session_env_file: None,
+            saved_env: Default::default(),
             launch_project: None,
             project_launch: None,
             library_return: None,
@@ -4039,6 +4117,7 @@ impl App {
                     skill_id: s.skill_id.clone(),
                     agent: s.agent.clone(),
                     conversation,
+                    env: s.launch_env.clone(),
                 })
             })
             .collect();
@@ -4229,13 +4308,17 @@ impl App {
             let id = self.next_id;
             // a persona's session is recorded as one again
             self.launch_agent = s.agent.clone();
+            // and its own variables set again
+            self.launch_env = s.env.clone();
             let spawned = match &attach {
                 Some(bg) => self.spawn_attached(id, &profile, bg, dir),
                 None => self.spawn_traced_with_env(id, profile, dir, &[], s.skill_id.as_deref()),
             };
             self.launch_agent = None;
+            self.launch_env.clear();
             match spawned {
                 Ok(mut session) => {
+                    session.launch_env = s.env;
                     session.skill_id = s.skill_id;
                     session.agent = s.agent;
                     session.conversation = conversation;
@@ -4293,6 +4376,22 @@ impl App {
         self.spawn_traced_full(id, profile, dir, env, skill_id, None, None, None, &[])
     }
 
+    /// The variables saved for new sessions: read from `profiles.toml`
+    /// on every spawn, so `agent-mux env set` in another shell reaches the
+    /// next session without a restart. A file that cannot be read leaves
+    /// the last tables known.
+    pub fn saved_session_env(&mut self) -> crate::session_env::SavedEnv {
+        if let Some(path) = &self.session_env_file {
+            match crate::session_env::SavedEnv::read(path) {
+                Ok(saved) => self.saved_env = saved,
+                Err(e) => {
+                    self.notice = Some(Notice::warn(format!("saved variables not read: {e}")))
+                }
+            }
+        }
+        self.saved_env.clone()
+    }
+
     /// The one spawn path: `spawn_traced_with_env` plus, for a loop run,
     /// the launch row's loop keys and policy and extra harness arguments
     /// (the MCP registration the loop composed itself).
@@ -4310,6 +4409,12 @@ impl App {
         loop_args: &[String],
     ) -> anyhow::Result<Session> {
         prepare_nested_tui(&mut profile);
+        // the operator's variables come first, so agent-mux's own below
+        // win: saved for every session, then the profile's, then this
+        // launch's
+        let launch_env = std::mem::take(&mut self.launch_env);
+        let mut user_env = self.saved_session_env().for_profile(&profile.name);
+        user_env.extend(launch_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         let (rows, cols) = self.pane_size;
         let mut plan = self
             .tracing
@@ -4352,10 +4457,10 @@ impl App {
             None => Vec::new(),
         };
         extra_args.extend(loop_args.iter().cloned());
-        let mut extra_env: Vec<(String, String)> = match &plan {
-            Some(p) => p.extra_env.clone(),
-            None => Vec::new(),
-        };
+        let mut extra_env: Vec<(String, String)> = user_env.into_iter().collect();
+        if let Some(p) = &plan {
+            extra_env.extend(p.extra_env.iter().cloned());
+        }
         extra_env.extend(env.iter().cloned());
         if let Some(p) = plan.as_ref() {
             extra_env.extend(self.memory_feed_env(p, &profile, is_loop));
@@ -4431,6 +4536,7 @@ impl App {
             &extra_env,
         )?;
         session.profile = profile;
+        session.launch_env = launch_env;
         session.briefing_path = briefing_path;
         session.group = group;
         session.swarm = swarm_launch;
@@ -5215,6 +5321,7 @@ impl App {
                         link: None,
                         attach: None,
                         env: Vec::new(),
+                        launch_env: Default::default(),
                     }) {
                         self.notice = Some(Notice::error(e));
                     }
@@ -6020,6 +6127,7 @@ impl App {
             link: None,
             attach: None,
             env: Vec::new(),
+            launch_env: Default::default(),
         })
     }
 
@@ -7097,6 +7205,35 @@ impl App {
                     Some(p) => p.clone(),
                     None => return,
                 };
+                let mut launch_env = match dialog.launch_env() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let Mode::NewSession(dialog) = &mut self.mode else {
+                            return;
+                        };
+                        dialog.error = Some(e);
+                        return;
+                    }
+                };
+                // saved first: a launch that cannot save them does not start
+                if !launch_env.is_empty() && dialog.remember_env != RememberEnv::No {
+                    let scope = match dialog.remember_env {
+                        RememberEnv::Profile => {
+                            crate::session_env::Scope::Profile(profile.name.clone())
+                        }
+                        _ => crate::session_env::Scope::All,
+                    };
+                    if let Err(e) = self.remember_session_env(&scope, &launch_env) {
+                        let Mode::NewSession(dialog) = &mut self.mode else {
+                            return;
+                        };
+                        dialog.error = Some(e);
+                        return;
+                    }
+                    // the session reads them from the saved tables, as the
+                    // next one will
+                    launch_env.clear();
+                }
                 let mut p_tracing = profile.tracing.unwrap_or_default();
                 if dialog.guard_available() {
                     match dialog.budget() {
@@ -7205,6 +7342,7 @@ impl App {
                     link: dialog.experiment_link(),
                     attach,
                     env,
+                    launch_env,
                 };
                 if let Err(e) = self.finish_dialog_launch(launch) {
                     let Mode::NewSession(dialog) = &mut self.mode else {
@@ -7247,16 +7385,50 @@ impl App {
     }
 
     /// Spawns what the New session dialog asked for.
+    /// Saves variables for later sessions: into `profiles.toml` when
+    /// there is one to write, else for this process only.
+    pub fn remember_session_env(
+        &mut self,
+        scope: &crate::session_env::Scope,
+        vars: &crate::session_env::Vars,
+    ) -> Result<(), String> {
+        match &self.session_env_file {
+            Some(path) => {
+                self.saved_env = crate::session_env::write(path, scope, vars, &[])
+                    .map_err(|e| format!("environment not saved: {e}"))?;
+            }
+            None => {
+                let table = match scope {
+                    crate::session_env::Scope::All => &mut self.saved_env.all,
+                    crate::session_env::Scope::Profile(name) => {
+                        self.saved_env.profiles.entry(name.clone()).or_default()
+                    }
+                };
+                table.extend(vars.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        let names: Vec<&str> = vars.keys().map(String::as_str).collect();
+        self.notice = Some(Notice::info(format!(
+            "saved {} for {}",
+            names.join(", "),
+            scope.label()
+        )));
+        Ok(())
+    }
+
     fn finish_dialog_launch(&mut self, l: DialogLaunch) -> Result<(), String> {
         let id = self.next_id;
         self.launch_agent = l.agent.clone();
+        self.launch_env = l.launch_env.clone();
         let spawned = match &l.attach {
             Some(background) => self.spawn_attached(id, &l.profile, background, l.dir),
             None => self.spawn_traced_with_env(id, l.profile, l.dir, &l.env, None),
         };
         // an attached session does not pass through the spawn that takes it
         self.launch_agent = None;
+        self.launch_env.clear();
         let mut session = spawned.map_err(|e| e.to_string())?;
+        session.launch_env = l.launch_env;
         session.agent = l.agent;
         session.opening_args = l.opening_args;
         session.continued_from = l.continued_from;
@@ -8567,6 +8739,7 @@ impl App {
         // a failed restore retried: still the conversation it restores,
         // attached to when Claude has it running in the background
         let restored_from = old.restored_from.clone();
+        let launch_env = old.launch_env.clone();
         let conversation = restored_from.as_ref().and(old.conversation.clone());
         let attach = conversation
             .as_deref()
@@ -8576,12 +8749,15 @@ impl App {
         // Launch extras are re-planned fresh too (never stored in the
         // profile), so a respawned Claude tab gets a NEW session uuid.
         let id = self.next_id;
+        self.launch_env = launch_env.clone();
         let spawned = match &attach {
             Some(bg) => self.spawn_attached(id, &profile, bg, dir),
             None => self.spawn_traced_with_env(id, profile, dir, &[], skill_id.as_deref()),
         };
+        self.launch_env.clear();
         match spawned {
             Ok(mut session) => {
+                session.launch_env = launch_env;
                 session.skill_id = skill_id;
                 session.restored_from = restored_from;
                 session.conversation = conversation;
@@ -9820,11 +9996,45 @@ mod dialog_tests {
         assert_eq!(d.field, DialogField::ContentMode);
 
         d.handle_key(&key(KeyCode::Tab), &ps);
+        assert_eq!(d.field, DialogField::Env);
+
+        d.handle_key(&key(KeyCode::Tab), &ps);
+        assert_eq!(d.field, DialogField::RememberEnv);
+
+        d.handle_key(&key(KeyCode::Tab), &ps);
         assert_eq!(d.field, DialogField::Profile);
 
         // BackTab reverse
         d.handle_key(&key(KeyCode::BackTab), &ps);
-        assert_eq!(d.field, DialogField::ContentMode);
+        assert_eq!(d.field, DialogField::RememberEnv);
+    }
+
+    #[test]
+    fn the_environment_field_reads_assignments_and_remember_cycles() {
+        let ps = profiles();
+        let mut d = DialogState::new(&ps);
+        d.field = DialogField::Env;
+        for c in "A=1 B='two words'".chars() {
+            d.handle_key(&key(KeyCode::Char(c)), &ps);
+        }
+        assert_eq!(
+            d.launch_env().unwrap(),
+            [
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "two words".to_string())
+            ]
+            .into()
+        );
+        d.env = "AGENT_MUX_MCP=x".into();
+        assert!(d.launch_env().unwrap_err().starts_with("environment:"));
+        d.field = DialogField::RememberEnv;
+        assert_eq!(d.remember_env, RememberEnv::No);
+        for expected in [RememberEnv::All, RememberEnv::Profile, RememberEnv::No] {
+            d.handle_key(&key(KeyCode::Char(' ')), &ps);
+            assert_eq!(d.remember_env, expected);
+        }
+        d.handle_key(&key(KeyCode::Left), &ps);
+        assert_eq!(d.remember_env, RememberEnv::Profile);
     }
 
     #[test]
@@ -9901,6 +10111,9 @@ mod dialog_tests {
                 DialogField::Approvals,
                 DialogField::Resume,
                 DialogField::OneShot,
+                // the session's environment, for every profile
+                DialogField::Env,
+                DialogField::RememberEnv,
                 // the budget guard: Claude's PreToolUse hook can refuse a call
                 DialogField::MaxCost,
                 DialogField::MaxTurns,
@@ -9917,6 +10130,8 @@ mod dialog_tests {
             DialogField::Approvals,
             DialogField::Resume,
             DialogField::OneShot,
+            DialogField::Env,
+            DialogField::RememberEnv,
             DialogField::MaxCost,
             DialogField::MaxTurns,
             DialogField::Profile,
@@ -9956,7 +10171,7 @@ mod dialog_tests {
         // a profile that is not a known CLI hides the four fields
         d.handle_key(&key(KeyCode::Down), &ps);
         assert_eq!(d.harness, None);
-        assert_eq!(d.fields().len(), 5);
+        assert_eq!(d.fields().len(), 7, "the environment is for every profile");
         d.handle_key(&key(KeyCode::Tab), &ps);
         assert_eq!(d.field, DialogField::Dir, "tab skips what is not shown");
     }

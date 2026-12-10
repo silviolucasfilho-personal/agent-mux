@@ -31,6 +31,10 @@ pub struct SavedSession {
     pub swarm: Option<crate::bus::swarm::SwarmLaunch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<String>,
+    /// The variables typed for this session in the New session dialog
+    /// (`session_env`): a restart sets them again.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: crate::session_env::Vars,
 }
 
 pub fn sessions_file_path() -> Option<PathBuf> {
@@ -76,6 +80,7 @@ mod tests {
         let path = dir.path().join("sessions.json");
         let sessions = vec![
             SavedSession {
+                env: [("API_BASE".to_string(), "http://localhost:8080".to_string())].into(),
                 swarm: None,
                 launch: None,
                 profile: Profile {
@@ -94,6 +99,7 @@ mod tests {
                 conversation: Some("uuid-123".into()),
             },
             SavedSession {
+                env: Default::default(),
                 swarm: None,
                 launch: None,
                 profile: Profile {

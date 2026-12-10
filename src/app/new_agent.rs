@@ -424,7 +424,8 @@ impl App {
         let mut d = super::DialogState::new(&self.profiles)
             .with_bypass_default(self.bypass_approvals_default, &self.profiles)
             .with_backend_options(default, available, &self.profiles)
-            .with_experiments(self.tracing.is_some());
+            .with_experiments(self.tracing.is_some())
+            .with_saved_env(self.saved_session_env());
         if let Some(p) = profile.filter(|p| *p < self.profiles.len()) {
             d.set_profile(p, &self.profiles);
         }

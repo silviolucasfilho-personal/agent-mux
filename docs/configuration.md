@@ -113,3 +113,36 @@ An `<id>` is the path under the library or any unique suffix or name: `loop-tria
 | `~/.agent-mux/` / `AGENT_MUX_LIBRARY_DIR` | The library root. |
 | `~/.agent-mux/skills/` / `AGENT_MUX_SKILLS_DIR` | The skills subtree; the variable keeps its earlier meaning. |
 | `editor` in `profiles.toml`, `$VISUAL`, `$EDITOR` | The editor, in that order; `vi` otherwise. |
+| `[env]`, `[profile_env."<profile>"]` in `profiles.toml` | Variables every new session gets (§8). |
+
+## 8. Session environment variables
+
+Sessions can be given environment variables of the operator's own, in three places:
+
+| Where | Reaches | Written by |
+| --- | --- | --- |
+| `[env]` in `profiles.toml` | every session agent-mux starts: interactive sessions, restored ones, workflow steps, loop runs, swarm workers (not a Claude Code conversation reattached from its background with `claude attach`, which keeps the environment it was started with) | `agent-mux env set`, or Remember → *Every session* in the New session dialog |
+| `[profile_env."<profile>"]` in `profiles.toml` | the sessions of one profile (one harness); wins over `[env]` | `agent-mux env set --profile <name>`, or Remember → *Every \<profile\> session* |
+| the dialog's Variables field | that one session; wins over both | the New session dialog (`n`), Remember → *This session* |
+
+```toml
+[env]
+API_BASE = "http://localhost:8080"
+
+[profile_env."Claude Code"]
+ANTHROPIC_LOG = "debug"
+```
+
+```sh
+agent-mux env ls [--profile P]                 list saved variables
+agent-mux env set [--profile P] NAME=VALUE...  save variables for new sessions
+agent-mux env unset [--profile P] NAME...      remove saved variables
+```
+
+`--profile` takes a profile's name (any case) or a harness (`claude`, `codex`, …).
+
+- The saved tables are read when each session starts, so `agent-mux env set` in another shell reaches the next session without restarting agent-mux. A session that is already running keeps the environment it started with: a process's environment cannot be changed from outside.
+- Variables typed for one session are kept in its entry of `sessions.json`, so a restart of agent-mux, or a respawn, sets them again.
+- agent-mux's own variables (`AGENT_MUX_*`, the MCP registration, the trace hooks) are set after these and are refused as names.
+- `agent-mux env set` and Remember change only their table's lines; every other line and comment of `profiles.toml` stays as it was. A layout the edit cannot follow (an inline `env = { … }`, a value over several lines) is refused, with nothing written; edit those by hand. A `profiles.toml` they create is readable by its owner only.
+- Values are stored as plain text, in `profiles.toml` and `sessions.json`. Keep a secret in your shell's environment, which every session inherits, rather than here.

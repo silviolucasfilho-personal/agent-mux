@@ -1299,6 +1299,7 @@ fn a_restart_reconnects_the_coordinator_to_its_swarm() {
     agent_mux::persistence::save_sessions(
         &file,
         &[agent_mux::persistence::SavedSession {
+            env: Default::default(),
             swarm: None,
             launch: None,
             profile,

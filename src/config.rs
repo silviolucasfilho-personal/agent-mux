@@ -591,6 +591,13 @@ pub struct Config {
     /// (`"code --wait"`); `$VISUAL`, then `$EDITOR`, then `vi` otherwise.
     #[serde(default)]
     pub editor: Option<String>,
+    /// Variables every new session gets (`[env]`, `session_env`).
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Variables the sessions of one profile get, by profile name
+    /// (`[profile_env."<name>"]`); they win over `[env]`.
+    #[serde(default)]
+    pub profile_env: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// Which file `load()` accepted. Not part of the TOML.
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
@@ -997,7 +1004,8 @@ fn mentions_langfuse_section(text: &str) -> bool {
 }
 
 /// Search order: ./profiles.toml, then ~/.agent-mux/profiles.toml.
-/// First file with profiles — or with a `[tracing]` section (default
+/// First file with profiles, saved session variables (`[env]`,
+/// `[profile_env.*]`) or a `[tracing]` section (default
 /// profiles are filled in for a tracing-only file; deliberately, such a cwd
 /// file shadows home-dir profiles, see the spec) — wins. Nothing usable ->
 /// built-in defaults.
@@ -1010,7 +1018,11 @@ pub fn load() -> anyhow::Result<Config> {
         if path.is_file() {
             let text = std::fs::read_to_string(&path)?;
             let mut cfg = parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-            if !cfg.profiles.is_empty() || cfg.tracing.is_some() {
+            if !cfg.profiles.is_empty()
+                || cfg.tracing.is_some()
+                || !cfg.env.is_empty()
+                || !cfg.profile_env.is_empty()
+            {
                 if cfg.profiles.is_empty() {
                     cfg.profiles = Config::default_profiles();
                 }
@@ -1031,6 +1043,8 @@ pub fn load() -> anyhow::Result<Config> {
         clean: false,
         bypass_approvals: None,
         editor: None,
+        env: Default::default(),
+        profile_env: Default::default(),
         loaded_from: None,
         legacy_langfuse_section: false,
     })
@@ -1062,6 +1076,8 @@ pub fn load_from_home(home: &Path) -> anyhow::Result<Config> {
         clean: false,
         bypass_approvals: None,
         editor: None,
+        env: Default::default(),
+        profile_env: Default::default(),
         loaded_from: None,
         legacy_langfuse_section: false,
     })
