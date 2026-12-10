@@ -985,6 +985,7 @@ async fn sessions_sharing_one_conversation_restore_only_one_onto_it() {
         bypass_approvals: None,
     };
     let entry = agent_mux::persistence::SavedSession {
+        env: Default::default(),
         swarm: None,
         launch: None,
         profile,
@@ -1102,6 +1103,7 @@ async fn restored_agy_sessions_take_their_own_workspace_conversation_from_the_st
             args.extend(["--conversation".into(), conv.into()]);
         }
         agent_mux::persistence::SavedSession {
+            env: Default::default(),
             swarm: None,
             launch: None,
             profile: Profile {

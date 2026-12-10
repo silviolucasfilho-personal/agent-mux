@@ -4197,6 +4197,7 @@ impl App {
             link: None,
             attach: None,
             env,
+            launch_env: Default::default(),
         });
         self.launch_project = None;
         started

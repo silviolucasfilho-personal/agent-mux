@@ -105,6 +105,7 @@ async fn main() -> Result<()> {
             Some("project") => return agent_mux::project::cli::run(&args[2..]).await,
             Some("agent") => return agent_mux::agents::cli::run(&args[2..]),
             Some("keys") => return agent_mux::keys_cli::run(&args[2..]),
+            Some("env") => return agent_mux::session_env::cli(&args[2..]),
             Some("md") => return agent_mux::markdown::cli::run(&args[2..]),
             Some("pty") => return agent_mux::ptylog::cli(&args[2..]),
             Some("memory") => return agent_mux::memory::cli::run(&args[2..]),
@@ -288,6 +289,8 @@ async fn main() -> Result<()> {
         .bypass_approvals
         .unwrap_or(agent_mux::app::DEFAULT_BYPASS_APPROVALS);
     app.config_path = cfg.loaded_from.clone();
+    // the variables saved for every session (`agent-mux env`, `session_env`)
+    app.session_env_file = agent_mux::session_env::config_file(app.config_path.as_deref());
     app.editor = cfg.editor.clone();
     // agent-mux feeds ai-memory from its trace store (`memory::feed`)
     app.memory_feed = true;

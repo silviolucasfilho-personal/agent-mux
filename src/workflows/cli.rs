@@ -342,6 +342,7 @@ pub(crate) fn headless() -> anyhow::Result<Headless> {
     app.workflows = crate::config::resolve_workflows(cfg.workflows.as_ref());
     app.loops = crate::config::resolve_loops(cfg.loops.as_ref());
     app.config_path = cfg.loaded_from.clone();
+    app.session_env_file = crate::session_env::config_file(app.config_path.as_deref());
     app.load_loop_registry();
     Ok(Headless { app, rx })
 }

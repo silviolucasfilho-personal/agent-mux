@@ -235,6 +235,9 @@ pub struct Session {
     /// handover's first message): a save leaves them out, so a restart
     /// does not send them again.
     pub opening_args: Vec<String>,
+    /// Variables typed for this session alone in the New session dialog
+    /// (`session_env`): kept so a restart or a respawn sets them again.
+    pub launch_env: crate::session_env::Vars,
     /// The session this one continues (`f`), as the sidebar names it:
     /// `Claude Code · agent-mux`.
     pub continued_from: Option<String>,
@@ -411,6 +414,7 @@ impl Session {
             agent: None,
             started_at: std::time::SystemTime::now(),
             opening_args: Vec::new(),
+            launch_env: Default::default(),
             continued_from: None,
             swarm: None,
             restored_from: None,

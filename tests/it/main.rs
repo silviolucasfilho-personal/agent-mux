@@ -32,6 +32,7 @@ mod project_trail;
 mod project_ui;
 mod pty_session;
 mod scroll_ux;
+mod session_env;
 mod session_handoff;
 mod session_history;
 mod session_tree_ui;

@@ -29,6 +29,7 @@ pub mod ptylog;
 pub mod search;
 pub mod selection;
 pub mod session;
+pub mod session_env;
 pub mod skill;
 pub mod status;
 pub mod tracing;
