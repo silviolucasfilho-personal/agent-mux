@@ -5,8 +5,10 @@
 //! folder and its sub-folders, and launches or resumes an LLM agent directly
 //! in the selected folder.
 
+use crate::factory::deliver::Tools;
 use crate::keymap::{self, Verb};
 use crate::workspace::activity::ActivitySource;
+use crate::workspace::new_repo;
 use crate::workspace::scan::scan_workspace;
 use crate::workspace::summary_cache::CachedSummary;
 use crate::workspace::{
@@ -70,6 +72,86 @@ pub enum Outcome {
 
 type SummarizeResult = (PathBuf, Result<CachedSummary, String>);
 
+/// Where the "new folder and GitHub repository" form is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoStage {
+    /// The fields are being filled in.
+    Editing,
+    /// The plan is being read (the folder, the login, GitHub).
+    Planning,
+    /// The plan is shown and waits for the operator's yes.
+    Confirm(new_repo::Plan),
+    /// The folder and the repository are being made.
+    Creating(new_repo::Plan),
+}
+
+/// The form `N` opens: a new folder and its GitHub repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRepoForm {
+    pub parent: String,
+    pub name: String,
+    pub owner: String,
+    pub visibility: new_repo::Visibility,
+    pub description: String,
+    /// The field with the keyboard, an index into [`NewRepoForm::FIELDS`].
+    pub field: usize,
+    pub stage: RepoStage,
+    pub error: Option<String>,
+}
+
+impl NewRepoForm {
+    pub const FIELDS: [&'static str; 5] = [
+        "Parent folder",
+        "Name",
+        "Owner",
+        "Visibility",
+        "Description",
+    ];
+    const VISIBILITY: usize = 3;
+
+    fn new(parent: &Path) -> Self {
+        NewRepoForm {
+            parent: tilde_path(parent),
+            name: String::new(),
+            owner: String::new(),
+            visibility: Default::default(),
+            description: String::new(),
+            field: 1,
+            stage: RepoStage::Editing,
+            error: None,
+        }
+    }
+
+    fn text_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 => Some(&mut self.parent),
+            1 => Some(&mut self.name),
+            2 => Some(&mut self.owner),
+            4 => Some(&mut self.description),
+            _ => None,
+        }
+    }
+
+    /// The request the fields describe; `owner/name` typed as the name
+    /// names the owner too.
+    pub fn request(&self) -> new_repo::Request {
+        let (owner, name) = new_repo::split_name(self.name.trim());
+        let typed = self.owner.trim();
+        new_repo::Request {
+            parent: new_repo::expand_home(self.parent.trim()),
+            name,
+            owner: owner.or_else(|| (!typed.is_empty()).then(|| typed.to_string())),
+            visibility: self.visibility,
+            description: self.description.trim().to_string(),
+        }
+    }
+}
+
+enum RepoResult {
+    Planned(Result<new_repo::Plan, String>),
+    Created(Result<new_repo::Created, String>),
+}
+
 pub struct WorkspacesView {
     pub root: PathBuf,
     pub library_root: PathBuf,
@@ -83,6 +165,13 @@ pub struct WorkspacesView {
     pub filter_text: String,
     pub summarizing: Option<PathBuf>,
     job: Option<Receiver<SummarizeResult>>,
+    /// The "new folder and GitHub repository" form, when it is open.
+    pub new_repo: Option<NewRepoForm>,
+    repo_job: Option<Receiver<RepoResult>>,
+    /// The folder the form just made, for `App` to open a session in.
+    pub created: Option<PathBuf>,
+    /// `gh`; a test names a stand-in.
+    pub tools: Tools,
     pub notice: Option<String>,
     pub error: Option<String>,
 }
@@ -130,6 +219,10 @@ impl WorkspacesView {
             filter_text: String::new(),
             summarizing: None,
             job: None,
+            new_repo: None,
+            repo_job: None,
+            created: None,
+            tools: crate::workspace::cli::gh_tools(),
             notice: None,
             error: None,
         }
@@ -238,6 +331,11 @@ impl WorkspacesView {
 
     /// Polls any running background LLM summary job.
     pub fn poll(&mut self) -> bool {
+        let repo = self.poll_repo();
+        self.poll_summary() || repo
+    }
+
+    fn poll_summary(&mut self) -> bool {
         let Some(rx) = &self.job else {
             return false;
         };
@@ -299,12 +397,191 @@ impl WorkspacesView {
         });
     }
 
+    /// Opens the form for a new folder and its GitHub repository. The
+    /// parent starts as the selected folder, or the folder that holds it
+    /// when the selected one is a project.
+    pub fn open_new_repo(&mut self) {
+        let parent = match self.selected_node() {
+            Some(n) if n.is_project && n.path != self.root => n
+                .path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.root.clone()),
+            Some(n) => n.path.clone(),
+            None => self.root.clone(),
+        };
+        self.new_repo = Some(NewRepoForm::new(&parent));
+    }
+
+    /// Whether a plan or a creation is running.
+    pub fn repo_busy(&self) -> bool {
+        self.repo_job.is_some()
+    }
+
+    fn start_repo_plan(&mut self) {
+        let Some(form) = &mut self.new_repo else {
+            return;
+        };
+        form.error = None;
+        let req = form.request();
+        if let Err(e) = new_repo::check_name(&req.name) {
+            form.error = Some(e);
+            form.field = 1;
+            return;
+        }
+        form.stage = RepoStage::Planning;
+        let tools = self.tools.clone();
+        let (tx, rx) = channel();
+        self.repo_job = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(RepoResult::Planned(new_repo::plan(&tools, &req)));
+        });
+    }
+
+    fn start_repo_create(&mut self, plan: new_repo::Plan) {
+        let Some(form) = &mut self.new_repo else {
+            return;
+        };
+        form.stage = RepoStage::Creating(plan.clone());
+        let tools = self.tools.clone();
+        let (tx, rx) = channel();
+        self.repo_job = Some(rx);
+        std::thread::spawn(move || {
+            let res = new_repo::create(&tools, &plan).map_err(|f| f.to_string());
+            let _ = tx.send(RepoResult::Created(res));
+        });
+    }
+
+    /// Takes a finished plan or creation; true when something changed.
+    fn poll_repo(&mut self) -> bool {
+        let Some(rx) = &self.repo_job else {
+            return false;
+        };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                RepoResult::Planned(Err("the step ended without an answer".into()))
+            }
+        };
+        self.repo_job = None;
+        match res {
+            RepoResult::Planned(Ok(plan)) => {
+                if let Some(form) = &mut self.new_repo {
+                    form.stage = RepoStage::Confirm(plan);
+                }
+            }
+            RepoResult::Planned(Err(e)) | RepoResult::Created(Err(e)) => match &mut self.new_repo {
+                Some(form) => {
+                    form.stage = RepoStage::Editing;
+                    form.error = Some(e);
+                }
+                None => self.error = Some(e),
+            },
+            RepoResult::Created(Ok(made)) => {
+                self.new_repo = None;
+                self.notice = Some(format!(
+                    "created {} and {}{}",
+                    tilde_path(&made.dir),
+                    made.repo,
+                    if made.url.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", made.url)
+                    }
+                ));
+                self.created = Some(made.dir);
+            }
+        }
+        true
+    }
+
+    fn handle_new_repo_key(&mut self, key: &KeyEvent) -> Outcome {
+        let Some(form) = &mut self.new_repo else {
+            return Outcome::None;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match form.stage.clone() {
+            RepoStage::Planning => {
+                if key.code == KeyCode::Esc {
+                    // the read is dropped; nothing was written
+                    self.repo_job = None;
+                    form.stage = RepoStage::Editing;
+                }
+            }
+            // a creation under way is not interrupted halfway
+            RepoStage::Creating(_) => {}
+            RepoStage::Confirm(plan) => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.start_repo_create(plan);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    form.stage = RepoStage::Editing;
+                }
+                _ => {}
+            },
+            RepoStage::Editing => {
+                let last = NewRepoForm::FIELDS.len() - 1;
+                match key.code {
+                    KeyCode::Esc => self.new_repo = None,
+                    KeyCode::Enter => self.start_repo_plan(),
+                    KeyCode::Char('s') if ctrl => self.start_repo_plan(),
+                    KeyCode::Tab | KeyCode::Down => {
+                        form.field = if form.field == last {
+                            0
+                        } else {
+                            form.field + 1
+                        };
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        form.field = if form.field == 0 {
+                            last
+                        } else {
+                            form.field - 1
+                        };
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                        if form.field == NewRepoForm::VISIBILITY =>
+                    {
+                        form.visibility = form.visibility.toggled();
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(t) = form.text_mut() {
+                            t.pop();
+                        }
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        if let Some(t) = form.text_mut() {
+                            t.clear();
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                        if let Some(t) = form.text_mut() {
+                            t.push(c);
+                            form.error = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Outcome::None
+    }
+
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        if self.new_repo.is_some() {
+            return self.handle_new_repo_key(key);
+        }
         self.error = None;
         self.notice = None;
 
         if self.filtering {
             return self.handle_filter_key(key);
+        }
+
+        if key.code == KeyCode::Char('N') {
+            self.open_new_repo();
+            return Outcome::None;
         }
 
         let aliased = keymap::list_alias(key);

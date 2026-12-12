@@ -1,10 +1,13 @@
 //! Drawing the Workspaces Explorer screen (`crate::app::workspaces_view`).
 
 use super::flow::{dim, head, hints};
-use crate::app::workspaces_view::{AgentItemRef, Pane, WorkspacesView, tilde_path};
+use crate::app::workspaces_view::{
+    AgentItemRef, NewRepoForm, Pane, RepoStage, WorkspacesView, tilde_path,
+};
 use crate::tracing::cli::{fmt_cost, fmt_tokens};
 use crate::workspace::SummarySource;
 use crate::workspace::activity::format_interval;
+use crate::workspace::new_repo::Visibility;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -54,6 +57,136 @@ pub fn draw(f: &mut Frame, area: Rect, v: &WorkspacesView) {
     draw_tree_pane(f, left_area, v);
     draw_dossier_pane(f, right_area, v);
     draw_footer_bar(f, foot, v);
+    if let Some(form) = &v.new_repo {
+        draw_new_repo(f, area, form);
+    }
+}
+
+/// The "new folder and GitHub repository" form, over the screen.
+fn draw_new_repo(f: &mut Frame, area: Rect, form: &NewRepoForm) {
+    let label = Style::default().fg(Color::DarkGray);
+    let mut lines: Vec<Line> = Vec::new();
+    let editing = form.stage == RepoStage::Editing;
+    let values = [
+        form.parent.clone(),
+        form.name.clone(),
+        if form.owner.is_empty() && !(editing && form.field == 2) {
+            "(you)".to_string()
+        } else {
+            form.owner.clone()
+        },
+        match form.visibility {
+            Visibility::Private => "[private]  public ".to_string(),
+            Visibility::Public => " private  [public]".to_string(),
+        },
+        form.description.clone(),
+    ];
+    for (i, (name, value)) in NewRepoForm::FIELDS.iter().zip(values).enumerate() {
+        let on = editing && form.field == i;
+        let mut spans = vec![
+            Span::styled(
+                if on { "> " } else { "  " },
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(format!("{name:<14}"), label),
+            Span::styled(
+                value,
+                if on {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ];
+        if on && i != 3 {
+            spans.push(Span::styled("▏", Style::default().fg(Color::Cyan)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::default());
+    let keys: &[(&str, &str)] = match &form.stage {
+        RepoStage::Editing => {
+            lines.push(Line::from(Span::styled(
+                "  The folder gets a git repository with one commit (README.md), and",
+                label,
+            )));
+            lines.push(Line::from(Span::styled(
+                "  the GitHub repository becomes its origin. Nothing is created yet.",
+                label,
+            )));
+            &[
+                ("Tab", "next field"),
+                ("Enter", "see the plan"),
+                ("Esc", "close"),
+            ]
+        }
+        RepoStage::Planning => {
+            lines.push(Line::from("  Reading the folder and GitHub…"));
+            &[("Esc", "back")]
+        }
+        RepoStage::Confirm(plan) => {
+            lines.push(Line::from(Span::styled(
+                "  This will be created:",
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            for l in plan.lines() {
+                let style = if l.starts_with("warning") {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(format!("  {l}"), style)));
+            }
+            &[("y", "create"), ("n", "back")]
+        }
+        RepoStage::Creating(plan) => {
+            lines.push(Line::from(format!(
+                "  Creating {} and {}…",
+                tilde_path(&plan.dir),
+                plan.repo
+            )));
+            &[]
+        }
+    };
+    if let Some(e) = &form.error {
+        lines.push(Line::default());
+        for l in e.lines() {
+            lines.push(Line::from(Span::styled(
+                format!("  {l}"),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+    lines.push(Line::default());
+    let mut foot = vec![Span::raw("  ")];
+    foot.extend(hints(keys).spans);
+    lines.push(Line::from(foot));
+
+    let width = area.width.saturating_sub(4).min(96);
+    // wrapped lines need room: count each line's rows at the inner width
+    let inner_w = width.saturating_sub(2).max(1) as usize;
+    let rows: usize = lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(inner_w))
+        .sum();
+    let height = (rows as u16 + 2).min(area.height);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" New folder and GitHub repository ");
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        rect,
+    );
 }
 
 fn draw_tree_pane(f: &mut Frame, area: Rect, v: &WorkspacesView) {
@@ -467,6 +600,7 @@ fn draw_footer_bar(f: &mut Frame, area: Rect, v: &WorkspacesView) {
             ("Enter", "open agent here"),
             ("r", "resume latest"),
             ("n", "new session"),
+            ("N", "new folder + repo"),
             ("Tab", "focus agents"),
             ("e/m", "open docs"),
             ("s", "LLM summary"),
@@ -514,4 +648,70 @@ fn wrap_text(s: &str, width: usize) -> Vec<String> {
         lines.push(String::new());
     }
     lines
+}
+
+#[cfg(test)]
+mod new_repo_tests {
+    use super::*;
+    use crate::workspace::activity::ActivitySource;
+    use crate::workspace::new_repo::Plan;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn text(v: &WorkspacesView, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, f.area(), v)).unwrap();
+        let b = t.backend().buffer().clone();
+        (0..b.area.height)
+            .map(|y| {
+                (0..b.area.width)
+                    .map(|x| b[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_form_shows_its_fields_then_the_plan_and_fits_a_tiny_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("lib");
+        let source = ActivitySource::load(None, None, &lib, Vec::new());
+        let mut v = WorkspacesView::open(tmp.path().into(), lib, "claude".into(), &source);
+        v.open_new_repo();
+        let form = v.new_repo.as_mut().unwrap();
+        form.name = "notes".into();
+        let shown = text(&v, 100, 30);
+        for want in [
+            "New folder and GitHub repository",
+            "Parent folder",
+            "notes",
+            "(you)",
+            "[private]",
+            "see the plan",
+        ] {
+            assert!(shown.contains(want), "missing {want:?} in\n{shown}");
+        }
+        v.new_repo.as_mut().unwrap().stage = RepoStage::Confirm(Plan {
+            dir: tmp.path().join("notes"),
+            repo: "octo/notes".into(),
+            visibility: Visibility::Private,
+            description: String::new(),
+            branch: "main".into(),
+            dir_exists: false,
+            warnings: vec!["inside another repository".into()],
+        });
+        let shown = text(&v, 100, 30);
+        for want in [
+            "This will be created",
+            "octo/notes (private)",
+            "warning",
+            "create",
+        ] {
+            assert!(shown.contains(want), "missing {want:?} in\n{shown}");
+        }
+        // no panic on a screen too small for it
+        text(&v, 3, 2);
+        text(&v, 20, 5);
+    }
 }

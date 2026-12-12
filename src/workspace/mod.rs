@@ -7,6 +7,7 @@
 
 pub mod activity;
 pub mod cli;
+pub mod new_repo;
 pub mod scan;
 pub mod summary_cache;
 

@@ -83,8 +83,8 @@ impl App {
                     || matches!(&self.mode, Mode::Swarm(v) if v.modal.is_some())
             }
             Commands | Help | FocusAgents | TestShortcuts | Quit | Runs | Skills
-            | Configuration | Memory | Workspaces | Library | Factory | Project | Swarm | Inbox
-            | History => true,
+            | Configuration | Memory | Workspaces | NewRepo | Library | Factory | Project
+            | Swarm | Inbox | History => true,
             ReturnToSession => self.return_session_id().is_some(),
             PrevSession | NextSession => session.is_some(),
             CloseAllSessions => !self.sessions.is_empty(),
@@ -341,6 +341,7 @@ impl App {
             Configuration => self.request_navigation(NavigationTarget::Configuration, now),
             Memory => self.request_navigation(NavigationTarget::Memory, now),
             Workspaces => self.request_navigation(NavigationTarget::Workspaces, now),
+            NewRepo => self.request_navigation(NavigationTarget::NewRepo, now),
             Library => self.request_navigation(NavigationTarget::Library, now),
             Factory => self.request_navigation(NavigationTarget::Factory, now),
             Project => self.request_navigation(NavigationTarget::Project, now),
@@ -453,6 +454,7 @@ pub enum NavigationTarget {
     Configuration,
     Memory,
     Workspaces,
+    NewRepo,
     Library,
     Factory,
     Project,
@@ -774,6 +776,7 @@ impl App {
             NavigationTarget::Configuration => self.open_config_view(),
             NavigationTarget::Memory => self.open_memory_view(),
             NavigationTarget::Workspaces => self.open_workspaces_view(),
+            NavigationTarget::NewRepo => self.open_new_repo_form(),
             NavigationTarget::Library => self.open_library(super::library::Section::Flows),
             NavigationTarget::Factory => self.open_factory(),
             NavigationTarget::Project => self.open_project(),
@@ -883,7 +886,7 @@ impl App {
             Mode::ConfigView(v) => matches!(v.pending, super::Pending::NewName { .. }),
             Mode::RunsView(v) => v.save_name.is_some(),
             Mode::Memory(v) => v.input.is_some(),
-            Mode::Workspaces(v) => v.filtering,
+            Mode::Workspaces(v) => v.filtering || v.new_repo.is_some(),
             Mode::Factory(v) => v.text_entry_active(),
             Mode::Project(v) => v.text_entry_active(),
             Mode::Swarm(v) => v.text_entry_active(),

@@ -19,6 +19,12 @@ pub const USAGE: &str = "agent-mux workspace <command>
   show [DIR] [--json]                 full dossier for DIR and its sub-folders
   summarize [DIR] [--harness H]       generate and cache an LLM summary for DIR
                                       (claude, codex, or agy; default: claude)
+  new NAME [--dir PARENT] [--owner OWNER] [--public] [--description TEXT] [--yes]
+                                      a new folder PARENT/NAME (default parent: the
+                                      current directory) and its GitHub repository
+                                      OWNER/NAME (default owner: you; private unless
+                                      --public), with a first commit pushed. Shows
+                                      the plan; creates only with --yes
 ";
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -33,6 +39,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         Some("show") => cmd_show(&args[1..]),
         Some("summarize") => cmd_summarize(&args[1..]),
+        Some("new") => cmd_new(&args[1..]),
         Some("help") | Some("--help") | Some("-h") => {
             print!("{USAGE}");
             Ok(())
@@ -41,6 +48,72 @@ pub fn run(args: &[String]) -> Result<()> {
             eprintln!("unknown workspace command {other:?}\n\n{USAGE}");
             std::process::exit(1);
         }
+    }
+}
+
+/// `gh`, or the stand-in a test names in `$AGENT_MUX_GH`.
+pub fn gh_tools() -> crate::factory::deliver::Tools {
+    match std::env::var("AGENT_MUX_GH") {
+        Ok(gh) if !gh.is_empty() => crate::factory::deliver::Tools { gh },
+        _ => Default::default(),
+    }
+}
+
+fn cmd_new(raw: &[String]) -> Result<()> {
+    use super::new_repo::{self, Request, Visibility};
+    let mut req = Request {
+        parent: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        ..Default::default()
+    };
+    let mut name: Option<String> = None;
+    let mut yes = false;
+    let mut i = 0;
+    let value = |i: &mut usize, flag: &str| -> Result<String> {
+        *i += 1;
+        raw.get(*i)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))
+    };
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--yes" | "-y" => yes = true,
+            "--public" => req.visibility = Visibility::Public,
+            "--private" => req.visibility = Visibility::Private,
+            "--dir" => req.parent = new_repo::expand_home(&value(&mut i, "--dir")?),
+            "--owner" => req.owner = Some(value(&mut i, "--owner")?),
+            "--description" | "-d" => req.description = value(&mut i, "--description")?,
+            s if !s.starts_with('-') && name.is_none() => name = Some(s.to_string()),
+            other => anyhow::bail!("unknown argument {other:?}\n\n{USAGE}"),
+        }
+        i += 1;
+    }
+    let Some(name) = name else {
+        anyhow::bail!("a name is needed\n\n{USAGE}");
+    };
+    let (owner, name) = new_repo::split_name(&name);
+    req.name = name;
+    if owner.is_some() {
+        req.owner = owner;
+    }
+
+    let tools = gh_tools();
+    let plan = new_repo::plan(&tools, &req).map_err(anyhow::Error::msg)?;
+    for line in plan.lines() {
+        println!("{line}");
+    }
+    if !yes {
+        println!("\nnothing was created; run again with --yes to create it");
+        return Ok(());
+    }
+    match new_repo::create(&tools, &plan) {
+        Ok(made) => {
+            println!("\ncreated {} and {}", made.dir.display(), made.repo);
+            if !made.url.is_empty() {
+                println!("{}", made.url);
+            }
+            Ok(())
+        }
+        Err(f) => anyhow::bail!("{f}"),
     }
 }
 
