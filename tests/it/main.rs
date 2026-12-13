@@ -63,6 +63,7 @@ mod web;
 mod workflow_cli;
 mod workflow_runs;
 mod workflow_ui;
+mod workspace_new;
 mod zz_sub;
 
 mod keyboard_ux;

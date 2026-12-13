@@ -3682,8 +3682,17 @@ impl App {
         if let Mode::Memory(view) = &mut self.mode {
             view.poll();
         }
-        if let Mode::Workspaces(view) = &mut self.mode {
-            view.poll();
+        let made = match &mut self.mode {
+            Mode::Workspaces(view) => {
+                view.poll();
+                view.created.take()
+            }
+            _ => None,
+        };
+        if let Some(dir) = made {
+            // the new folder joins the tree, and a session is one choice away
+            self.workspaces_outcome(workspaces_view::Outcome::Reload);
+            self.workspaces_outcome(workspaces_view::Outcome::NewSessionDialogInDir(dir));
         }
         self.factory_tick(now);
         self.project_tick();
@@ -5252,6 +5261,17 @@ impl App {
             default_harness,
             &source,
         )));
+    }
+
+    /// F1 → "New folder and GitHub repository…": the Workspaces Explorer
+    /// with its form open.
+    pub fn open_new_repo_form(&mut self) {
+        if !matches!(self.mode, Mode::Workspaces(_)) {
+            self.open_workspaces_view();
+        }
+        if let Mode::Workspaces(view) = &mut self.mode {
+            view.open_new_repo();
+        }
     }
 
     fn workspace_activity_source(&self) -> crate::workspace::activity::ActivitySource {

@@ -9,6 +9,7 @@ The **Workspaces** screen (`Mode::Workspaces`, `src/workspace/`, `src/app/worksp
   - `agent-mux workspace ls [DIR] [--depth N] [--json]`
   - `agent-mux workspace show [DIR] [--json]`
   - `agent-mux workspace summarize [DIR] [--harness claude|codex|agy]`
+  - `agent-mux workspace new NAME [--dir PARENT] [--owner OWNER] [--public] [--description TEXT] [--yes]`
 
 ## What is inspected per folder
 
@@ -36,9 +37,33 @@ The **Workspaces** screen (`Mode::Workspaces`, `src/workspace/`, `src/app/worksp
 | `Enter` | On a folder: launch a new agent session immediately in that folder with the default harness. On an agent item in the right pane: attach to a live session, open loop runs, launch a persona, or resume a past session |
 | `r` | Resume the most recent past session in the selected folder (or run/resume the selected item in the right pane) |
 | `n` | Open the New Session dialog pre-filled with the selected folder's path |
+| `N` | Open the form for a new folder and its GitHub repository (below) |
 | `e` | Open the folder's `AGENTS.md`, `CLAUDE.md` or `README.md` in the Markdown viewer (or edit a selected loop/persona in the right pane) |
 | `s` | Generate or refresh the folder's cached LLM summary in the background |
 | `/` | Filter folders by name, technology, framework, or agent |
 | `→` / `←` | Step the workspace root down into the selected sub-folder (`→`) or up to the parent directory (`←`) |
 | `Ctrl+R` | Rescan the filesystem and refresh agent activity |
 | `Esc` / `q` | Back / close |
+
+## A new folder and its GitHub repository
+
+`N` on the screen, F1 → **New folder and GitHub repository…**, or `agent-mux workspace new NAME` make a folder and its GitHub repository in one step (`src/workspace/new_repo.rs`).
+
+The form has five fields: **Parent folder** (the selected folder, or the one that holds it when the selected folder is a project), **Name** (the folder's and the repository's; `owner/name` names the owner too), **Owner** (empty is your own account; an organization otherwise), **Visibility** (private unless you change it: `Space`, `←`, `→`) and **Description**. `Tab` moves between fields, `Enter` reads the plan, `Esc` closes.
+
+Nothing is created before your yes. `Enter` only reads: that the parent is a folder, that the new folder is not there (or is there and empty), your login (`gh api user`) and that the repository is not on GitHub yet (`gh repo view`). The plan is then shown, and `y` creates:
+
+1. the folder;
+2. a git repository in it (`git init -b <branch>`: your `init.defaultBranch`, else `main`) with one commit, `Initial commit`, holding a `README.md` with the name and the description;
+3. the GitHub repository, with the folder's `origin` set to it and the commit pushed (`gh repo create <owner>/<name> --private|--public --source <folder> --remote origin --push`).
+
+Afterwards the New Session dialog opens on the new folder; `Esc` there leaves only the folder and the repository.
+
+What it refuses, changing nothing: a name GitHub does not accept, a folder that is there and not empty, a repository that already exists, `gh` not signed in. A parent inside another git repository is a warning in the plan. When GitHub refuses after the folder is made, the folder and its commit stay, and the message gives the `gh repo create` line that finishes it by hand.
+
+From a shell the same plan is printed, and `--yes` creates:
+
+```
+agent-mux workspace new notes --description "My notes"          # the plan only
+agent-mux workspace new my-org/notes --public --dir ~/work --yes
+```
