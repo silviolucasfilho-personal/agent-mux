@@ -90,6 +90,7 @@ impl App {
             CloseAllSessions => !self.sessions.is_empty(),
             Restart => true,
             ToggleSidebar => matches!(self.mode, Mode::Main | Mode::TraceBrowser(_)),
+            SidebarWider | SidebarNarrower | SidebarReset => self.sidebar_shown(),
             Traces => true,
             SetVerdict => matches!(&self.mode, Mode::TraceBrowser(b) if !b.turns.is_empty()),
             FindNext | FindPrev => {
@@ -275,6 +276,7 @@ impl App {
                         "No session available"
                     }
                     ToggleSidebar => "This screen has no sidebar control",
+                    SidebarWider | SidebarNarrower | SidebarReset => "This screen shows no sidebar",
                     Edit if in_swarm => "Changes to the plan are said to the coordinator",
                     _ => "Unavailable for this screen or selection",
                 }
@@ -327,6 +329,9 @@ impl App {
                     self.toggle_sidebar();
                 }
             }
+            SidebarWider => self.resize_sidebar(super::SIDEBAR_STEP),
+            SidebarNarrower => self.resize_sidebar(-super::SIDEBAR_STEP),
+            SidebarReset => self.reset_sidebar_width(),
             Traces => self.request_navigation(NavigationTarget::Traces, now),
             Runs => self.request_navigation(NavigationTarget::Runs, now),
             PrevSession => self.select_adjacent_session(-1),

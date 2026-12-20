@@ -226,6 +226,8 @@ pub enum Action {
     RespawnSelected,
     ToggleTracing,
     ToggleSidebar,
+    /// `<` / `>` in the Agents list: the sidebar narrower or wider.
+    ResizeSidebar(i16),
     ToggleSidebarSection,
     /// Space in the Active section: fold or unfold the loop or workflow
     /// the selected session belongs to.
@@ -723,6 +725,8 @@ pub fn dispatch(mode: &Mode, key: &KeyEvent, ctx: &DispatchCtx) -> Action {
                     App::workflows_section_action(key).unwrap_or(Action::None)
                 }
                 KeyCode::Char('b') | KeyCode::Char('B') => Action::ToggleSidebar,
+                KeyCode::Char('<') if !ctx.sidebar_hidden => Action::ResizeSidebar(-SIDEBAR_STEP),
+                KeyCode::Char('>') if !ctx.sidebar_hidden => Action::ResizeSidebar(SIDEBAR_STEP),
                 KeyCode::Tab | KeyCode::BackTab => Action::FocusPane,
                 KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
                 KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
@@ -1774,6 +1778,9 @@ pub(crate) fn readable(text: &str) -> String {
 /// sessions it lists. The list itself is capped at 500 sessions; a launch
 /// scan a few times that covers them even when a workspace is all loops
 /// and workflows.
+/// Columns one `<` / `>` (or one resize command) moves the divider.
+pub const SIDEBAR_STEP: i16 = 2;
+
 const GROUP_SCAN_LIMIT: usize = 5_000;
 
 /// How often the live refresh re-reads the parents anyway, with no new
@@ -2859,6 +2866,14 @@ pub struct App {
     pub collapsed_agents: std::collections::HashSet<String>,
     /// Overall terminal dimensions (rows, cols).
     pub terminal_size: (u16, u16),
+    /// The sidebar's width the operator chose (`ui::SIDEBAR_WIDTH` until
+    /// they resize it); [`App::sidebar_cols`] is what the screen gets.
+    pub sidebar_width: u16,
+    /// True while the divider is being dragged with the mouse.
+    pub sidebar_drag: bool,
+    /// Where the chosen width is kept between runs; `None` (tests) keeps
+    /// it in memory only.
+    pub ui_state_file: Option<std::path::PathBuf>,
     /// Skill packages, loaded at startup and rescanned when the Skills
     /// view opens; `launch_skill` resolves ids against this list.
     pub skills: Vec<crate::skill::SkillDefinition>,
@@ -3130,6 +3145,9 @@ impl App {
             collapsed_groups: std::collections::HashSet::new(),
             collapsed_agents: std::collections::HashSet::new(),
             terminal_size: (27, 112),
+            sidebar_width: ui::SIDEBAR_WIDTH,
+            sidebar_drag: false,
+            ui_state_file: None,
             skills,
             hidden_skills,
             skill_install_home: None,
@@ -3515,6 +3533,127 @@ impl App {
         self.forward_bytes(&bytes);
     }
 
+    /// The sidebar's columns on this screen: the chosen width, cut so a
+    /// wide choice still leaves `ui::MAIN_MIN` columns to the main pane
+    /// (never below the default width, which every screen had before).
+    pub fn sidebar_cols(&self) -> u16 {
+        let room = self
+            .terminal_size
+            .1
+            .saturating_sub(ui::MAIN_MIN)
+            .max(ui::SIDEBAR_WIDTH);
+        self.sidebar_width.min(room)
+    }
+
+    /// The sidebar's columns, 0 when it is hidden.
+    fn side_w(&self) -> u16 {
+        if self.sidebar_hidden {
+            0
+        } else {
+            self.sidebar_cols()
+        }
+    }
+
+    /// Whether this screen draws the sidebar (the Agents list, or a tree
+    /// in its place), so its divider can be dragged.
+    pub fn sidebar_shown(&self) -> bool {
+        match &self.mode {
+            Mode::Library(_) | Mode::Swarm(_) | Mode::SessionRun(_) | Mode::Run(_) => true,
+            Mode::Main => !self.sidebar_hidden,
+            Mode::TraceBrowser(b) => b.with_sidebar && !self.sidebar_hidden,
+            _ => false,
+        }
+    }
+
+    /// Makes the sidebar `width` columns wide, within what the screen
+    /// holds, and gives the main pane the rest.
+    pub fn set_sidebar_width(&mut self, width: u16) {
+        let width = ui::clamp_sidebar_width(width, self.terminal_size.1);
+        if width == self.sidebar_width {
+            return;
+        }
+        self.sidebar_width = width;
+        self.recompute_pane_size();
+    }
+
+    /// The sidebar wider (`by > 0`) or narrower, and the width saved.
+    pub fn resize_sidebar(&mut self, by: i16) {
+        let now = self.sidebar_cols() as i16;
+        self.set_sidebar_width((now + by).max(0) as u16);
+        self.save_ui_state();
+        self.notice = Some(Notice::info(format!(
+            "sidebar {} columns wide",
+            self.sidebar_width
+        )));
+    }
+
+    /// The sidebar back to its default width.
+    pub fn reset_sidebar_width(&mut self) {
+        self.set_sidebar_width(ui::SIDEBAR_WIDTH);
+        self.save_ui_state();
+    }
+
+    /// Reads the saved width from `ui_state_file`.
+    pub fn load_ui_state(&mut self) {
+        let Some(path) = &self.ui_state_file else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let width = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("sidebar_width").and_then(|w| w.as_u64()));
+        if let Some(w) = width {
+            // kept as chosen: `sidebar_cols` fits it to the screen, whose
+            // size is not known yet
+            self.sidebar_width = (w.min(1000) as u16).max(ui::SIDEBAR_MIN);
+            self.recompute_pane_size();
+        }
+    }
+
+    fn save_ui_state(&self) {
+        let Some(path) = &self.ui_state_file else {
+            return;
+        };
+        let text = format!("{{\n  \"sidebar_width\": {}\n}}\n", self.sidebar_width);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, text);
+    }
+
+    /// A press, a drag or a release on the divider between the sidebar
+    /// and the main pane; true when the event was the divider's.
+    fn sidebar_divider_mouse(&mut self, ev: &MouseEvent) -> bool {
+        if self.sidebar_drag {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    // the pointer is on the sidebar's last column
+                    self.set_sidebar_width(ev.column.saturating_add(1));
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.sidebar_drag = false;
+                    self.save_ui_state();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if ev.kind != MouseEventKind::Down(MouseButton::Left) || !self.sidebar_shown() {
+            return false;
+        }
+        // the sidebar's right border and the pane's left border, above
+        // the status bar
+        let w = self.sidebar_cols();
+        let on_divider = ev.column + 1 == w || ev.column == w;
+        if on_divider && ev.row + 1 < self.terminal_size.0 {
+            self.sidebar_drag = true;
+            return true;
+        }
+        false
+    }
+
     /// Toggles the sidebar visibility, expanding or contracting the harness.
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_hidden = !self.sidebar_hidden;
@@ -3535,10 +3674,8 @@ impl App {
     /// trace strip, which takes its rows from the bottom of the pane.
     fn recompute_pane_size(&mut self) {
         let (rows, cols) = self.terminal_size;
-        let (pane_rows, pane_cols) = ui::main_pane_inner_dims(
-            ratatui::layout::Rect::new(0, 0, cols, rows),
-            self.sidebar_hidden,
-        );
+        let (pane_rows, pane_cols) =
+            ui::main_pane_inner_dims(ratatui::layout::Rect::new(0, 0, cols, rows), self.side_w());
         let pane_rows = pane_rows.saturating_sub(self.strip_rows()).max(1);
         self.set_pane_size(pane_rows, pane_cols);
     }
@@ -5169,7 +5306,7 @@ impl App {
             return;
         }
         self.link_keys_suspended = false;
-        let link = ui::pane_local_with_sidebar(column, row, self.pane_size, self.sidebar_hidden)
+        let link = ui::pane_local_with_sidebar(column, row, self.pane_size, self.side_w())
             .and_then(|(lcol, lrow)| {
                 let s = self.sessions.get_mut(self.selected)?;
                 let (len, offset) = s.scroll_view();
@@ -6338,6 +6475,9 @@ impl App {
         if self.command_overlay.is_some() || self.shortcut_probe.is_some() {
             return;
         }
+        if self.sidebar_divider_mouse(&ev) {
+            return;
+        }
         if ev.kind == MouseEventKind::Down(MouseButton::Left) {
             let action = self
                 .footer_controls
@@ -6471,10 +6611,13 @@ impl App {
             && matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
             && self.selection.as_ref().is_none_or(|a| !a.dragging)
             && ev.column > 0
-            && ev.column < ui::SIDEBAR_WIDTH.saturating_sub(1)
+            && ev.column < self.sidebar_cols().saturating_sub(1)
         {
-            let (agents_rect, history_rect) =
-                ui::sidebar_areas(self.terminal_size.0, self.history_sessions.len());
+            let (agents_rect, history_rect) = ui::sidebar_areas_w(
+                self.terminal_size.0,
+                self.history_sessions.len(),
+                self.sidebar_cols(),
+            );
             if ev.row >= agents_rect.y && ev.row < agents_rect.y + agents_rect.height {
                 if ev.row > agents_rect.y
                     && ev.row < agents_rect.y + agents_rect.height.saturating_sub(1)
@@ -6546,15 +6689,12 @@ impl App {
                 MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
             );
         let pane_pos =
-            ui::pane_local_with_sidebar(ev.column, ev.row, self.pane_size, self.sidebar_hidden);
+            ui::pane_local_with_sidebar(ev.column, ev.row, self.pane_size, self.side_w());
         let (lcol, lrow) = match pane_pos {
             Some(p) => p,
-            None if finalizing_drag => ui::pane_clamped_with_sidebar(
-                ev.column,
-                ev.row,
-                self.pane_size,
-                self.sidebar_hidden,
-            ),
+            None if finalizing_drag => {
+                ui::pane_clamped_with_sidebar(ev.column, ev.row, self.pane_size, self.side_w())
+            }
             // Wheel gestures should scroll the selected session even when
             // the pointer is over the sidebar. This is especially important
             // for macOS trackpads: the pointer often stays parked over the
@@ -6566,12 +6706,15 @@ impl App {
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
             ) =>
             {
-                if !self.sidebar_hidden && ev.column < ui::SIDEBAR_WIDTH {
+                if !self.sidebar_hidden && ev.column < self.sidebar_cols() {
                     // over the Agents list a wheel scrolls the list when it
                     // overflows, else the selected session (a trackpad often
                     // rests there); History scrolls
-                    let (agents_rect, history_rect) =
-                        ui::sidebar_areas(self.terminal_size.0, self.history_sessions.len());
+                    let (agents_rect, history_rect) = ui::sidebar_areas_w(
+                        self.terminal_size.0,
+                        self.history_sessions.len(),
+                        self.sidebar_cols(),
+                    );
                     if ev.row < history_rect.y
                         && self.scroll_agents_list(
                             agents_rect,
@@ -6806,6 +6949,7 @@ impl App {
             Action::None => {}
             Action::Quit => self.should_quit = true,
             Action::EnterConfirmQuit => self.mode = Mode::ConfirmQuit,
+            Action::ResizeSidebar(by) => self.resize_sidebar(by),
             Action::ToggleSidebar => self.toggle_sidebar(),
             Action::MoveDown => {
                 self.selection = None;
@@ -8959,11 +9103,7 @@ impl App {
             return;
         }
         self.pane_size = (rows, cols);
-        let side_w = if self.sidebar_hidden {
-            0
-        } else {
-            ui::SIDEBAR_WIDTH
-        };
+        let side_w = self.side_w();
         self.terminal_size = (rows + 3 + self.strip_rows(), cols + side_w + 2);
         for s in &mut self.sessions {
             s.resize(rows, cols);

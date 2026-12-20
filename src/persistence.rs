@@ -46,6 +46,15 @@ pub fn sessions_file_path() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".agent-mux").join("sessions.json"))
 }
 
+/// Where the screen's layout choices (the sidebar's width) are kept:
+/// `$AGENT_MUX_UI_STATE_FILE`, else `ui.json` beside the sessions file.
+pub fn ui_state_file_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("AGENT_MUX_UI_STATE_FILE") {
+        return Some(PathBuf::from(p));
+    }
+    sessions_file_path().and_then(|p| p.parent().map(|d| d.join("ui.json")))
+}
+
 pub fn load_saved_sessions(path: &Path) -> Vec<SavedSession> {
     if !path.is_file() {
         return Vec::new();

@@ -821,9 +821,11 @@ fn draw_picker(f: &mut Frame, area: Rect, app: &App, p: &Picker) {
 /// status bar, as for the Swarm screen.
 pub fn draw_screen(f: &mut Frame, body: Rect, app: &App, now: Instant) {
     let Mode::Library(st) = &app.mode else { return };
-    let [side, main] =
-        Layout::horizontal([Constraint::Length(super::SIDEBAR_WIDTH), Constraint::Min(0)])
-            .areas(body);
+    let [side, main] = Layout::horizontal([
+        Constraint::Length(app.sidebar_cols().min(body.width)),
+        Constraint::Min(0),
+    ])
+    .areas(body);
     draw_tree(f, side, app, st, now);
     draw_pane(f, main, app, st, now);
 }
