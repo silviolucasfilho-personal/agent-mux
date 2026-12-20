@@ -37,6 +37,18 @@ use std::time::Instant;
 use tui_term::widget::PseudoTerminal;
 
 pub const SIDEBAR_WIDTH: u16 = 30;
+/// The narrowest the operator can make the sidebar.
+pub const SIDEBAR_MIN: u16 = 16;
+/// The columns a resize always leaves to the main pane.
+pub const MAIN_MIN: u16 = 24;
+
+/// A sidebar width the screen can hold: at least [`SIDEBAR_MIN`], and
+/// leaving [`MAIN_MIN`] columns to the main pane (the minimum wins on a
+/// screen too narrow for both).
+pub fn clamp_sidebar_width(wanted: u16, total_cols: u16) -> u16 {
+    let max = total_cols.saturating_sub(MAIN_MIN).max(SIDEBAR_MIN);
+    wanted.clamp(SIDEBAR_MIN, max)
+}
 
 #[derive(Clone, Copy)]
 struct PlatformKeys {
@@ -134,7 +146,12 @@ pub fn agent_line_at(heights: &[usize], start: usize, row: usize) -> Option<usiz
 /// keeps up to six rows (fewer when it has fewer sessions, and never more
 /// than a third of the height); the Agents list takes the rest.
 pub fn sidebar_areas(total_height: u16, history_count: usize) -> (Rect, Rect) {
-    let side_area = Rect::new(0, 0, SIDEBAR_WIDTH, total_height.saturating_sub(1));
+    sidebar_areas_w(total_height, history_count, SIDEBAR_WIDTH)
+}
+
+/// [`sidebar_areas`] for a sidebar `width` columns wide.
+pub fn sidebar_areas_w(total_height: u16, history_count: usize, width: u16) -> (Rect, Rect) {
+    let side_area = Rect::new(0, 0, width, total_height.saturating_sub(1));
     let wanted = (history_count as u16 + 2).clamp(3, 6);
     let history_rows = wanted.min(side_area.height / 3);
     let [agents, history] =
@@ -185,11 +202,10 @@ pub fn status_label_style(status: Status) -> (String, Style) {
 }
 
 /// (rows, cols) inside the main pane's borders, given the full terminal
-/// rect and sidebar visibility. Keep in sync with the Layout in draw():
-/// 1 status-bar row at the bottom, optional SIDEBAR_WIDTH columns on the left,
-/// 1-cell border all around the main pane.
-pub fn main_pane_inner_dims(total: Rect, sidebar_hidden: bool) -> (u16, u16) {
-    let sidebar_w = if sidebar_hidden { 0 } else { SIDEBAR_WIDTH };
+/// rect and the sidebar's width (0 when it is hidden). Keep in sync with
+/// the Layout in draw(): 1 status-bar row at the bottom, the sidebar's
+/// columns on the left, 1-cell border all around the main pane.
+pub fn main_pane_inner_dims(total: Rect, sidebar_w: u16) -> (u16, u16) {
     let rows = total.height.saturating_sub(1).saturating_sub(2).max(1);
     let cols = total
         .width
@@ -201,31 +217,28 @@ pub fn main_pane_inner_dims(total: Rect, sidebar_hidden: bool) -> (u16, u16) {
 
 /// (rows, cols) inside the main pane's borders, assuming the sidebar is visible.
 pub fn main_pane_inner(total: Rect) -> (u16, u16) {
-    main_pane_inner_dims(total, false)
+    main_pane_inner_dims(total, SIDEBAR_WIDTH)
 }
 
-/// (x, y) of the main pane's interior top-left cell based on sidebar visibility.
-pub fn pane_origin(sidebar_hidden: bool) -> (u16, u16) {
-    if sidebar_hidden {
-        (1, 1)
-    } else {
-        (SIDEBAR_WIDTH + 1, 1)
-    }
+/// (x, y) of the main pane's interior top-left cell for a sidebar
+/// `sidebar_w` columns wide (0 when it is hidden).
+pub fn pane_origin(sidebar_w: u16) -> (u16, u16) {
+    (sidebar_w + 1, 1)
 }
 
 /// (x, y) of the main pane's interior top-left cell when the sidebar is visible.
 pub const PANE_ORIGIN: (u16, u16) = (SIDEBAR_WIDTH + 1, 1);
 
 /// Translate absolute terminal coordinates into pane-local (col, row),
-/// accounting for whether the sidebar is currently hidden.
+/// accounting for the sidebar's width (0 when it is hidden).
 pub fn pane_local_with_sidebar(
     col: u16,
     row: u16,
     pane: (u16, u16),
-    sidebar_hidden: bool,
+    sidebar_w: u16,
 ) -> Option<(u16, u16)> {
     let (rows, cols) = pane;
-    let (x0, y0) = pane_origin(sidebar_hidden);
+    let (x0, y0) = pane_origin(sidebar_w);
     if col >= x0 && col < x0 + cols && row >= y0 && row < y0 + rows {
         Some((col - x0, row - y0))
     } else {
@@ -237,7 +250,7 @@ pub fn pane_local_with_sidebar(
 /// `pane` is App's pane_size, i.e. (rows, cols). None = outside the pane
 /// interior (border cells count as outside).
 pub fn pane_local(col: u16, row: u16, pane: (u16, u16)) -> Option<(u16, u16)> {
-    pane_local_with_sidebar(col, row, pane, false)
+    pane_local_with_sidebar(col, row, pane, SIDEBAR_WIDTH)
 }
 
 /// Like `pane_local_with_sidebar`, but clamps out-of-range terminal coordinates into the
@@ -246,10 +259,10 @@ pub fn pane_clamped_with_sidebar(
     col: u16,
     row: u16,
     pane: (u16, u16),
-    sidebar_hidden: bool,
+    sidebar_w: u16,
 ) -> (u16, u16) {
     let (rows, cols) = pane;
-    let (x0, y0) = pane_origin(sidebar_hidden);
+    let (x0, y0) = pane_origin(sidebar_w);
     let max_x = x0 + cols.saturating_sub(1);
     let max_y = y0 + rows.saturating_sub(1);
     let cx = col.clamp(x0, max_x);
@@ -263,7 +276,7 @@ pub fn pane_clamped_with_sidebar(
 /// drag still needs a definite final position rather than being stranded
 /// with `dragging: true` forever.
 pub fn pane_clamped(col: u16, row: u16, pane: (u16, u16)) -> (u16, u16) {
-    pane_clamped_with_sidebar(col, row, pane, false)
+    pane_clamped_with_sidebar(col, row, pane, SIDEBAR_WIDTH)
 }
 
 /// Applies REVERSED to every cell of `inner` whose grid-absolute position
@@ -323,6 +336,7 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     let [body, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
     // the Trace Browser takes the whole screen unless asked for the sidebar
     let browser_alone = matches!(&app.mode, Mode::TraceBrowser(b) if !b.with_sidebar);
+    let side_w = app.sidebar_cols().min(body.width);
     if let Mode::Library(_) = &app.mode {
         // the Library: its tree where the Agents list is, the selected
         // row's card in the main pane (`ui::library`)
@@ -331,26 +345,26 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
         // the Agents layout: the swarm tree where the Agents list is, the
         // selected row in the main pane (`ui::swarm_board`)
         let [side, main] =
-            Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)]).areas(body);
+            Layout::horizontal([Constraint::Length(side_w), Constraint::Min(0)]).areas(body);
         swarm_board::draw_tree(f, side, view);
         swarm_board::draw_pane(f, main, view, app, now);
     } else if let Mode::SessionRun(st) = &app.mode {
         // one session, a skill's or a persona's, in the same layout
         let [side, main] =
-            Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)]).areas(body);
+            Layout::horizontal([Constraint::Length(side_w), Constraint::Min(0)]).areas(body);
         session_screen::draw_tree(f, side, st);
         session_screen::draw_pane(f, main, st, app, now);
     } else if let Mode::Run(st) = &app.mode {
         // the same layout for a flow run: its tree, then the selected row
         let [side, main] =
-            Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)]).areas(body);
+            Layout::horizontal([Constraint::Length(side_w), Constraint::Min(0)]).areas(body);
         run_screen::draw_tree(f, side, st);
         run_screen::draw_pane(f, main, st);
     } else if app.sidebar_hidden || browser_alone {
         draw_main(f, body, app, now);
     } else {
         let [side, main] =
-            Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)]).areas(body);
+            Layout::horizontal([Constraint::Length(side_w), Constraint::Min(0)]).areas(body);
         draw_sidebar(f, side, app, now);
         draw_main(f, main, app, now);
     }
@@ -421,7 +435,8 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &App, now: Instant) {
     // `area` is the body, without the status bar; `sidebar_areas` takes the
     // terminal height and leaves the bar out itself, as the mouse code
     // (`pane_size.0 + 3`) does, so drawing and clicks agree
-    let (agents_area, history_area) = sidebar_areas(area.height + 1, app.history_sessions.len());
+    let (agents_area, history_area) =
+        sidebar_areas_w(area.height + 1, app.history_sessions.len(), area.width);
     draw_agents_list(f, agents_area, app, now);
     draw_history_sidebar(f, history_area, app);
 }
@@ -6546,23 +6561,23 @@ mod tests {
         let total = ratatui::layout::Rect::new(0, 0, 100, 40);
         // when sidebar is visible (SIDEBAR_WIDTH = 30):
         // cols = 100 - 30 - 2 = 68, rows = 40 - 1 - 2 = 37
-        assert_eq!(main_pane_inner_dims(total, false), (37, 68));
+        assert_eq!(main_pane_inner_dims(total, SIDEBAR_WIDTH), (37, 68));
         // when sidebar is hidden:
         // cols = 100 - 0 - 2 = 98, rows = 40 - 1 - 2 = 37
-        assert_eq!(main_pane_inner_dims(total, true), (37, 98));
+        assert_eq!(main_pane_inner_dims(total, 0), (37, 98));
     }
 
     #[test]
     fn pane_local_with_sidebar_hidden() {
-        assert_eq!(pane_origin(true), (1, 1));
+        assert_eq!(pane_origin(0), (1, 1));
         let pane = (37u16, 98u16);
-        assert_eq!(pane_local_with_sidebar(1, 1, pane, true), Some((0, 0)));
+        assert_eq!(pane_local_with_sidebar(1, 1, pane, 0), Some((0, 0)));
         assert_eq!(
-            pane_local_with_sidebar(1 + 97, 1 + 36, pane, true),
+            pane_local_with_sidebar(1 + 97, 1 + 36, pane, 0),
             Some((97, 36))
         );
-        assert_eq!(pane_local_with_sidebar(0, 1, pane, true), None); // left border
-        assert_eq!(pane_local_with_sidebar(1 + 98, 1, pane, true), None);
+        assert_eq!(pane_local_with_sidebar(0, 1, pane, 0), None); // left border
+        assert_eq!(pane_local_with_sidebar(1 + 98, 1, pane, 0), None);
     }
 
     #[test]

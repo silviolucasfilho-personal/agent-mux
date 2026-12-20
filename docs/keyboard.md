@@ -13,6 +13,7 @@ The persistent footer provides clickable Commands, Focus Agents and Return to se
 | Focus Agents | Reveal the sidebar and focus the Agents list; repeating it never hides the list. |
 | Return to session | Return to the session from which the app screen was opened, falling back to the selected session if the original is gone. |
 | Show/hide sidebar | Change layout on Main or the Trace Browser; it does not leave an editor. Hiding the focused sidebar transfers focus to the pane. |
+| Sidebar wider / Sidebar narrower / Reset sidebar width | Move the divider between the sidebar and the main pane by two columns, or back to the default 30. Also `>` and `<` in the Agents list, and a drag of the divider with the mouse. See "Resizing the panels". |
 | F2 | Legacy list/pane focus toggle on Main, separate from sidebar visibility. |
 
 Leaving an editor with unsaved changes through Commands asks before discarding. `y` continues; `n` or Esc keeps the editor. Enter does not discard changes.
@@ -87,3 +88,13 @@ Letters remain literal while editing. Enter finishes a single-line field; in mul
 Compose task and argument fields use Enter for a newline and Ctrl+S or Ctrl+Enter (or Submit dialog in Commands) to submit. Ctrl+Enter needs a terminal that reports modified keys (the kitty keyboard protocol); elsewhere it arrives as a plain Enter, so Ctrl+S is the one that always works. Destructive confirmations require `y`; Enter does not approve them.
 
 With session focus, ordinary characters, Ctrl letters, Alt, Esc, Tab and Enter go to the harness. Only recognized application chords and the explicit session scroll controls are intercepted. Host copy/paste shortcuts continue to use the terminal's clipboard path; when the terminal has no selection of its own and hands `⌘C` over (Ghostty does under the kitty protocol), agent-mux copies its own selection, and no `⌘` letter is ever typed into the session as the bare letter. Application editors never scroll a background session in response to their navigation keys.
+
+## Resizing the panels
+
+The divider between the sidebar (the Agents list, or the tree that takes its place on the Library, Swarm and run screens) and the main pane can be moved:
+
+- **Mouse:** press on the divider (the sidebar's right border or the pane's left border) and drag. The session's terminal is resized as you drag.
+- **Keys:** `>` and `<` in the Agents list, two columns at a time.
+- **Commands:** F1 → **Sidebar wider**, **Sidebar narrower**, **Reset sidebar width**; these work on every screen that shows the sidebar.
+
+The sidebar is never narrower than 16 columns and always leaves the main pane 24. One width is shared by every screen and kept between runs in `~/.agent-mux/ui.json` (`$AGENT_MUX_UI_STATE_FILE`). A width chosen on a wide terminal is cut on a narrower one and comes back when the terminal is wide again.
