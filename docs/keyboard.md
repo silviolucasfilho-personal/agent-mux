@@ -13,7 +13,8 @@ The persistent footer provides clickable Commands, Focus Agents and Return to se
 | Focus Agents | Reveal the sidebar and focus the Agents list; repeating it never hides the list. |
 | Return to session | Return to the session from which the app screen was opened, falling back to the selected session if the original is gone. |
 | Show/hide sidebar | Change layout on Main or the Trace Browser; it does not leave an editor. Hiding the focused sidebar transfers focus to the pane. |
-| Sidebar wider / Sidebar narrower / Reset sidebar width | Move the divider between the sidebar and the main pane by two columns, or back to the default 30. Also `>` and `<` in the Agents list, and a drag of the divider with the mouse. See "Resizing the panels". |
+| Sidebar wider / Sidebar narrower / Reset sidebar width | Move the divider between the sidebar and the main pane by two columns, or back to the default 30. Also `Ctrl+Shift+←/→` anywhere, `>` and `<` in the Agents list, and a drag of the divider with the mouse. See "Resizing the panels". |
+| History taller / History shorter / Reset History height | Move the divider between the Agents list and History by two rows, or back to the automatic height. Also `+` and `-` in the Agents list, and a drag of that divider. See "Resizing the panels". |
 | F2 | Legacy list/pane focus toggle on Main, separate from sidebar visibility. |
 
 Leaving an editor with unsaved changes through Commands asks before discarding. `y` continues; `n` or Esc keeps the editor. Enter does not discard changes.
@@ -93,8 +94,16 @@ With session focus, ordinary characters, Ctrl letters, Alt, Esc, Tab and Enter g
 
 The divider between the sidebar (the Agents list, or the tree that takes its place on the Library, Swarm and run screens) and the main pane can be moved:
 
-- **Mouse:** press on the divider (the sidebar's right border or the pane's left border) and drag. The session's terminal is resized as you drag.
-- **Keys:** `>` and `<` in the Agents list, two columns at a time.
+- **Mouse:** press on the divider (the sidebar's right border or the pane's left border) and drag. The session's terminal is resized as you drag. The divider carries a grip, `◂▸`, at mid height; under the pointer it lights up, the pointer becomes the left-right resize arrows (OSC 22 `col-resize`, in terminals that change the pointer's shape: Ghostty, kitty, WezTerm, foot) and the status bar says how to move it, and during a drag the bar shows the width.
+- **Keys:** `Ctrl+Shift+←` and `Ctrl+Shift+→` (`⌃⇧←` / `⌃⇧→` on macOS) on every screen that shows the sidebar, two columns at a time. They work while you type in a session and are never forwarded to it. `>` and `<` do the same in the Agents list. The chord needs a terminal that reports modifiers (the kitty keyboard protocol); elsewhere use the mouse or the commands.
 - **Commands:** F1 → **Sidebar wider**, **Sidebar narrower**, **Reset sidebar width**; these work on every screen that shows the sidebar.
+
+The divider between the Agents list and History, inside the sidebar, moves the same way on the screens that show both (Agents, and the Trace Browser with its sidebar):
+
+- **Mouse:** drag the line between the two (the Agents list's bottom border or History's top border). It carries a grip, `▴▾`, near its right end; under the pointer it lights up, the pointer becomes the up-down resize arrows (`row-resize`) and the status bar says how to move it.
+- **Keys:** `+` (or `=`) and `-` in the Agents list, two rows at a time.
+- **Commands:** F1 → **History taller**, **History shorter**, **Reset History height** (back to the automatic height: up to six rows, by how many past sessions there are).
+
+History keeps at least 3 rows and leaves the Agents list 5; the chosen height is kept in the same file.
 
 The sidebar is never narrower than 16 columns and always leaves the main pane 24. One width is shared by every screen and kept between runs in `~/.agent-mux/ui.json` (`$AGENT_MUX_UI_STATE_FILE`). A width chosen on a wide terminal is cut on a narrower one and comes back when the terminal is wide again.

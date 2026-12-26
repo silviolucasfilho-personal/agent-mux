@@ -280,6 +280,31 @@ pub(super) fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .map(|s| (s.clone(), Color::White))
         .or_else(|| {
+            // the divider under the pointer says how it is moved
+            (app.history_drag || app.history_hover)
+                .then(|| {
+                    let text = if app.history_drag {
+                        format!(" ↕ History {} rows", app.history_height())
+                    } else {
+                        " ↕ drag to resize History · + / - in the Agents list".to_string()
+                    };
+                    (text, Color::Yellow)
+                })
+                .or_else(|| {
+                    (app.sidebar_drag || app.sidebar_hover).then(|| {
+                        let text = if app.sidebar_drag {
+                            format!(" ↔ sidebar {} columns", app.sidebar_cols())
+                        } else {
+                            format!(
+                                " ↔ drag to resize the sidebar · {} from the keyboard",
+                                crate::keymap::sidebar_resize_label()
+                            )
+                        };
+                        (text, Color::Yellow)
+                    })
+                })
+        })
+        .or_else(|| {
             app.notice.as_ref().map(|notice| {
                 let color = match notice.level {
                     crate::app::NoticeLevel::Info => Color::Cyan,
