@@ -136,3 +136,182 @@ async fn the_library_shares_the_divider() {
     assert_eq!(app.sidebar_cols(), 40);
     assert_eq!(pane_left(&app), 40);
 }
+
+/// The whole frame as rows of text, and whether a cell is drawn yellow.
+fn frame(app: &App) -> ratatui::buffer::Buffer {
+    let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    t.draw(|f| ui::draw(f, app, Instant::now())).unwrap();
+    t.backend().buffer().clone()
+}
+
+fn row_text(b: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..120).map(|x| b[(x, y)].symbol().to_string()).collect()
+}
+
+#[tokio::test]
+async fn the_divider_shows_a_grip_and_says_how_it_moves_under_the_pointer() {
+    use ratatui::style::Color;
+    let mut app = app();
+    // the grip is always drawn at mid height, over the two borders
+    let b = frame(&app);
+    let mid = 39 / 2;
+    assert_eq!(b[(29, mid)].symbol(), "◂");
+    assert_eq!(b[(30, mid)].symbol(), "▸");
+    assert_ne!(b[(29, 5)].fg, Color::Yellow, "not lit before the pointer");
+    assert!(!row_text(&b, 39).contains("drag to resize"));
+
+    // the pointer on the divider lights it and the status bar says how
+    assert_eq!(app.pointer(), agent_mux::app::Pointer::Text);
+    mouse(&mut app, MouseEventKind::Moved, 30, 5);
+    assert!(app.sidebar_hover);
+    // and the pointer takes the resize shape
+    assert_eq!(app.pointer(), agent_mux::app::Pointer::Resize);
+    assert_eq!(app.pointer().shape(), "col-resize");
+    let b = frame(&app);
+    assert_eq!(b[(29, 5)].fg, Color::Yellow);
+    assert_eq!(b[(30, 5)].fg, Color::Yellow);
+    let bar = row_text(&b, 39);
+    assert!(bar.contains("drag to resize the sidebar"), "{bar}");
+
+    // and off it, it is plain again
+    mouse(&mut app, MouseEventKind::Moved, 60, 5);
+    assert!(!app.sidebar_hover);
+    assert_eq!(app.pointer(), agent_mux::app::Pointer::Text);
+    assert!(!row_text(&frame(&app), 39).contains("drag to resize"));
+
+    // while it is dragged the bar says the width
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 30, 5);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 39, 5);
+    let bar = row_text(&frame(&app), 39);
+    assert!(bar.contains("sidebar 40 columns"), "{bar}");
+    // the shape stays for the whole drag, wherever the pointer is
+    assert_eq!(app.pointer(), agent_mux::app::Pointer::Resize);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 39, 5);
+}
+
+#[tokio::test]
+async fn ctrl_shift_arrows_resize_with_either_focus_and_never_reach_the_session() {
+    let mut app = app();
+    let cs = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+    let before = app.sidebar_cols();
+    app.handle_key(&KeyEvent::new(KeyCode::Right, cs), Instant::now());
+    assert_eq!(app.sidebar_cols(), before + 2);
+    // with the pane focused too: the key is agent-mux's, not the session's
+    app.focus = agent_mux::app::Focus::Pane;
+    app.handle_key(&KeyEvent::new(KeyCode::Left, cs), Instant::now());
+    app.handle_key(&KeyEvent::new(KeyCode::Left, cs), Instant::now());
+    assert_eq!(app.sidebar_cols(), before - 2);
+    // on the Library as well
+    app.focus = agent_mux::app::Focus::List;
+    app.execute_command(ActionId::Library, Instant::now());
+    assert!(matches!(app.mode, Mode::Library(_)));
+    app.handle_key(&KeyEvent::new(KeyCode::Right, cs), Instant::now());
+    assert_eq!(app.sidebar_cols(), before);
+    // a hidden sidebar leaves the key alone
+    app.mode = Mode::Main;
+    app.toggle_sidebar();
+    app.handle_key(&KeyEvent::new(KeyCode::Right, cs), Instant::now());
+    app.toggle_sidebar();
+    assert_eq!(app.sidebar_cols(), before);
+}
+
+/// The row where the frame drew History's top border: the second `┌` in
+/// column 0.
+fn history_top(app: &App) -> u16 {
+    let b = frame(app);
+    (1..39)
+        .find(|y| b[(0, *y)].symbol() == "┌")
+        .expect("History's corner")
+}
+
+#[tokio::test]
+async fn the_divider_between_agents_and_history_moves_and_is_saved() {
+    use agent_mux::app::Pointer;
+    use ratatui::style::Color;
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("ui.json");
+    let mut app = app();
+    app.ui_state_file = Some(file.clone());
+    // automatic: three to six rows by the past sessions, on a sidebar of 39
+    let auto = app.history_height();
+    assert!((3..=6).contains(&auto), "{auto}");
+    let top = history_top(&app);
+    assert_eq!(top, 39 - auto);
+    // its grip is drawn over the two borders
+    let b = frame(&app);
+    assert_eq!(b[(26, top - 1)].symbol(), "▴");
+    assert_eq!(b[(26, top)].symbol(), "▾");
+
+    // the pointer on it: lit, the up-down shape, and the bar says how
+    mouse(&mut app, MouseEventKind::Moved, 10, top);
+    assert!(app.history_hover);
+    assert_eq!(app.pointer(), Pointer::ResizeRows);
+    assert_eq!(app.pointer().shape(), "row-resize");
+    let b = frame(&app);
+    assert_eq!(b[(10, top)].fg, Color::Yellow);
+    assert!(row_text(&b, 39).contains("drag to resize History"));
+    // the corner belongs to the other divider
+    mouse(&mut app, MouseEventKind::Moved, 29, top);
+    assert!(!app.history_hover);
+    assert_eq!(app.pointer(), Pointer::Resize);
+
+    // dragged up to row 20: History is the 19 rows from there to the bar
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        10,
+        top - 1,
+    );
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 10, 20);
+    assert_eq!(app.pointer(), Pointer::ResizeRows);
+    assert!(row_text(&frame(&app), 39).contains("History 19 rows"));
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 10, 20);
+    assert_eq!(history_top(&app), 20);
+    assert_eq!(app.history_height(), 19);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("\"history_rows\": 19"), "{saved}");
+    assert!(saved.contains("\"sidebar_width\": 30"), "{saved}");
+
+    // limits: the Agents list keeps five rows, History three
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 10, 20);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 10, 0);
+    assert_eq!(app.history_height(), 39 - ui::AGENTS_MIN);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 10, 38);
+    assert_eq!(app.history_height(), ui::HISTORY_MIN);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 10, 38);
+
+    // keys in the Agents list, and the commands
+    app.handle_key(
+        &KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE),
+        Instant::now(),
+    );
+    assert_eq!(app.history_height(), 5);
+    app.handle_key(
+        &KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE),
+        Instant::now(),
+    );
+    assert_eq!(app.history_height(), 3);
+    app.execute_command(ActionId::HistoryTaller, Instant::now());
+    app.execute_command(ActionId::HistoryTaller, Instant::now());
+    assert_eq!(app.history_height(), 7);
+
+    // the next start has it
+    let mut next = self::app();
+    next.ui_state_file = Some(file.clone());
+    next.load_ui_state();
+    assert_eq!(next.history_height(), 7);
+
+    // and the automatic height comes back
+    app.execute_command(ActionId::HistoryReset, Instant::now());
+    assert_eq!(app.history_height(), auto);
+    assert!(
+        !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("history_rows")
+    );
+
+    // a screen with a tree of its own has no such divider
+    app.execute_command(ActionId::Library, Instant::now());
+    mouse(&mut app, MouseEventKind::Moved, 10, top);
+    assert!(!app.history_hover);
+}

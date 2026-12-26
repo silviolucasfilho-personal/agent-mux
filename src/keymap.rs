@@ -286,6 +286,31 @@ pub fn chord(key: &KeyEvent) -> Option<Chord> {
     })
 }
 
+/// `Ctrl+Shift+←` / `Ctrl+Shift+→`: the sidebar narrower or wider, as a
+/// direction (-1, 1). Kept out of [`Chord`]: it works on every screen that
+/// shows the sidebar, session pane included, and `⌘←`/`⌘→` are the host
+/// terminal's own (line start and end).
+pub fn sidebar_resize_chord(key: &KeyEvent) -> Option<i16> {
+    let m = key.modifiers;
+    if !(m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::SHIFT)) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Left => Some(-1),
+        KeyCode::Right => Some(1),
+        _ => None,
+    }
+}
+
+/// The label of [`sidebar_resize_chord`] on this platform.
+pub fn sidebar_resize_label() -> &'static str {
+    if MACOS {
+        "⌃⇧←/→"
+    } else {
+        "Ctrl+Shift+←/→"
+    }
+}
+
 /// The label of a chord for this platform and terminal: the `⌘` form on
 /// macOS, the `Ctrl+Shift` form elsewhere, and the protocol-free form
 /// (`F2`, `F1`) when the terminal reports no modifiers (`enhanced` false
@@ -660,6 +685,9 @@ pub enum ActionId {
     SidebarWider,
     SidebarNarrower,
     SidebarReset,
+    HistoryTaller,
+    HistoryShorter,
+    HistoryReset,
     Quit,
     Traces,
     Runs,
@@ -989,6 +1017,30 @@ pub const ACTIONS: &[ActionDef] = &[
         theme: ActionTheme::Navigation,
         label: "Reset sidebar width",
         keywords: "layout resize panel panels width default divider",
+        key: None,
+        scope: ActionScope::Global,
+    },
+    ActionDef {
+        id: ActionId::HistoryTaller,
+        theme: ActionTheme::Navigation,
+        label: "History taller",
+        keywords: "layout resize panel panels height bigger grow divider agents",
+        key: None,
+        scope: ActionScope::Global,
+    },
+    ActionDef {
+        id: ActionId::HistoryShorter,
+        theme: ActionTheme::Navigation,
+        label: "History shorter",
+        keywords: "layout resize panel panels height smaller shrink divider agents",
+        key: None,
+        scope: ActionScope::Global,
+    },
+    ActionDef {
+        id: ActionId::HistoryReset,
+        theme: ActionTheme::Navigation,
+        label: "Reset History height",
+        keywords: "layout resize panel panels height default automatic divider",
         key: None,
         scope: ActionScope::Global,
     },

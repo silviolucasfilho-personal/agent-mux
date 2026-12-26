@@ -228,6 +228,8 @@ pub enum Action {
     ToggleSidebar,
     /// `<` / `>` in the Agents list: the sidebar narrower or wider.
     ResizeSidebar(i16),
+    /// History taller or shorter by this many rows.
+    ResizeHistory(i16),
     ToggleSidebarSection,
     /// Space in the Active section: fold or unfold the loop or workflow
     /// the selected session belongs to.
@@ -727,6 +729,10 @@ pub fn dispatch(mode: &Mode, key: &KeyEvent, ctx: &DispatchCtx) -> Action {
                 KeyCode::Char('b') | KeyCode::Char('B') => Action::ToggleSidebar,
                 KeyCode::Char('<') if !ctx.sidebar_hidden => Action::ResizeSidebar(-SIDEBAR_STEP),
                 KeyCode::Char('>') if !ctx.sidebar_hidden => Action::ResizeSidebar(SIDEBAR_STEP),
+                KeyCode::Char('+') | KeyCode::Char('=') if !ctx.sidebar_hidden => {
+                    Action::ResizeHistory(HISTORY_STEP)
+                }
+                KeyCode::Char('-') if !ctx.sidebar_hidden => Action::ResizeHistory(-HISTORY_STEP),
                 KeyCode::Tab | KeyCode::BackTab => Action::FocusPane,
                 KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
                 KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
@@ -1774,12 +1780,39 @@ pub(crate) fn readable(text: &str) -> String {
     text.replace('\t', "    ").replace('\r', "")
 }
 
+/// A shape of the mouse pointer agent-mux asks the terminal for (OSC 22,
+/// CSS cursor names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pointer {
+    /// The terminal's own shape over text.
+    Text = 0,
+    /// A hand, on a link with ⌘ held.
+    Link = 1,
+    /// Left-right arrows, on the sidebar's divider.
+    Resize = 2,
+    /// Up-down arrows, on the divider between the Agents list and History.
+    ResizeRows = 3,
+}
+
+impl Pointer {
+    pub fn shape(self) -> &'static str {
+        match self {
+            Pointer::Text => "text",
+            Pointer::Link => "pointer",
+            Pointer::Resize => "col-resize",
+            Pointer::ResizeRows => "row-resize",
+        }
+    }
+}
+
 /// How many launch rows the browser reads to work out the parents of the
 /// sessions it lists. The list itself is capped at 500 sessions; a launch
 /// scan a few times that covers them even when a workspace is all loops
 /// and workflows.
 /// Columns one `<` / `>` (or one resize command) moves the divider.
 pub const SIDEBAR_STEP: i16 = 2;
+/// The step of `+` and `-` in the Agents list, in rows.
+pub const HISTORY_STEP: i16 = 2;
 
 const GROUP_SCAN_LIMIT: usize = 5_000;
 
@@ -2871,6 +2904,15 @@ pub struct App {
     pub sidebar_width: u16,
     /// True while the divider is being dragged with the mouse.
     pub sidebar_drag: bool,
+    /// The pointer is over the divider: it is drawn lit, with its hint.
+    pub sidebar_hover: bool,
+    /// History's height in the sidebar, borders included, when the
+    /// operator chose one; `None` is the automatic height.
+    pub history_rows: Option<u16>,
+    /// The divider between the Agents list and History is being dragged.
+    pub history_drag: bool,
+    /// The pointer is over that divider.
+    pub history_hover: bool,
     /// Where the chosen width is kept between runs; `None` (tests) keeps
     /// it in memory only.
     pub ui_state_file: Option<std::path::PathBuf>,
@@ -3147,6 +3189,10 @@ impl App {
             terminal_size: (27, 112),
             sidebar_width: ui::SIDEBAR_WIDTH,
             sidebar_drag: false,
+            sidebar_hover: false,
+            history_rows: None,
+            history_drag: false,
+            history_hover: false,
             ui_state_file: None,
             skills,
             hidden_skills,
@@ -3593,6 +3639,55 @@ impl App {
         self.save_ui_state();
     }
 
+    /// The sidebar is the Agents list over History here (not a tree of
+    /// another screen), so the divider between the two can be moved.
+    pub fn history_shown(&self) -> bool {
+        match &self.mode {
+            Mode::Main => !self.sidebar_hidden,
+            Mode::TraceBrowser(b) => b.with_sidebar && !self.sidebar_hidden,
+            _ => false,
+        }
+    }
+
+    /// The Agents list's and History's rectangles as the frame draws them.
+    fn sidebar_split(&self) -> (ratatui::layout::Rect, ratatui::layout::Rect) {
+        ui::sidebar_areas_h(
+            self.terminal_size.0,
+            self.history_sessions.len(),
+            self.sidebar_cols(),
+            self.history_rows,
+        )
+    }
+
+    /// History's height now, borders included.
+    pub fn history_height(&self) -> u16 {
+        self.sidebar_split().1.height
+    }
+
+    /// Makes History `rows` tall (borders included), within what the
+    /// sidebar holds; the Agents list takes the rest.
+    pub fn set_history_rows(&mut self, rows: u16) {
+        let side = self.terminal_size.0.saturating_sub(1);
+        self.history_rows = Some(ui::clamp_history_rows(rows, side));
+    }
+
+    /// History taller (`by > 0`) or shorter, and the height saved.
+    pub fn resize_history(&mut self, by: i16) {
+        let now = self.history_height() as i16;
+        self.set_history_rows((now + by).max(0) as u16);
+        self.save_ui_state();
+        self.notice = Some(Notice::info(format!(
+            "History {} rows tall",
+            self.history_height()
+        )));
+    }
+
+    /// History back to its automatic height.
+    pub fn reset_history_height(&mut self) {
+        self.history_rows = None;
+        self.save_ui_state();
+    }
+
     /// Reads the saved width from `ui_state_file`.
     pub fn load_ui_state(&mut self) {
         let Some(path) = &self.ui_state_file else {
@@ -3601,10 +3696,17 @@ impl App {
         let Ok(text) = std::fs::read_to_string(path) else {
             return;
         };
-        let width = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.get("sidebar_width").and_then(|w| w.as_u64()));
-        if let Some(w) = width {
+        let state = serde_json::from_str::<serde_json::Value>(&text).ok();
+        let number = |key: &str| {
+            state
+                .as_ref()
+                .and_then(|v| v.get(key).and_then(|w| w.as_u64()))
+        };
+        if let Some(rows) = number("history_rows") {
+            // fitted to the screen when it is drawn, as the width is
+            self.history_rows = Some((rows.min(1000) as u16).max(ui::HISTORY_MIN));
+        }
+        if let Some(w) = number("sidebar_width") {
             // kept as chosen: `sidebar_cols` fits it to the screen, whose
             // size is not known yet
             self.sidebar_width = (w.min(1000) as u16).max(ui::SIDEBAR_MIN);
@@ -3616,7 +3718,14 @@ impl App {
         let Some(path) = &self.ui_state_file else {
             return;
         };
-        let text = format!("{{\n  \"sidebar_width\": {}\n}}\n", self.sidebar_width);
+        let history = self
+            .history_rows
+            .map(|rows| format!(",\n  \"history_rows\": {rows}"))
+            .unwrap_or_default();
+        let text = format!(
+            "{{\n  \"sidebar_width\": {}{history}\n}}\n",
+            self.sidebar_width
+        );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -3626,6 +3735,21 @@ impl App {
     /// A press, a drag or a release on the divider between the sidebar
     /// and the main pane; true when the event was the divider's.
     fn sidebar_divider_mouse(&mut self, ev: &MouseEvent) -> bool {
+        if self.history_drag {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    // the pointer is on History's top border
+                    let side = self.terminal_size.0.saturating_sub(1);
+                    self.set_history_rows(side.saturating_sub(ev.row));
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.history_drag = false;
+                    self.save_ui_state();
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.sidebar_drag {
             match ev.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
@@ -3640,16 +3764,37 @@ impl App {
             }
             return true;
         }
-        if ev.kind != MouseEventKind::Down(MouseButton::Left) || !self.sidebar_shown() {
-            return false;
-        }
         // the sidebar's right border and the pane's left border, above
         // the status bar
         let w = self.sidebar_cols();
-        let on_divider = ev.column + 1 == w || ev.column == w;
-        if on_divider && ev.row + 1 < self.terminal_size.0 {
-            self.sidebar_drag = true;
-            return true;
+        let on_divider = self.sidebar_shown()
+            && (ev.column + 1 == w || ev.column == w)
+            && ev.row + 1 < self.terminal_size.0;
+        // the Agents list's bottom border and History's top border, left
+        // of the other divider
+        let on_history = !on_divider && self.history_shown() && ev.column + 1 < w && {
+            let history = self.sidebar_split().1;
+            history.height > 0 && (ev.row == history.y || ev.row + 1 == history.y)
+        };
+        if ev.kind == MouseEventKind::Moved {
+            // lit while the pointer is on it; the move still reaches the
+            // screen under it
+            self.sidebar_hover = on_divider;
+            self.history_hover = on_history;
+            return false;
+        }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+            // a press says where the pointer is as well as a move does
+            self.sidebar_hover = on_divider;
+            self.history_hover = on_history;
+            if on_divider {
+                self.sidebar_drag = true;
+                return true;
+            }
+            if on_history {
+                self.history_drag = true;
+                return true;
+            }
         }
         false
     }
@@ -4993,6 +5138,13 @@ impl App {
             self.handle_search_key(key);
             return;
         }
+        // the sidebar's width, from any screen that shows it and with
+        // either focus: the one resize key that works while typing
+        if let Some(dir) = crate::keymap::sidebar_resize_chord(key).filter(|_| self.sidebar_shown())
+        {
+            self.resize_sidebar(dir * SIDEBAR_STEP);
+            return;
+        }
         if self.handle_ux_key(key) {
             return;
         }
@@ -5293,6 +5445,25 @@ impl App {
     /// Whether the pointer should be a hand: ⌘ held over a link.
     pub fn link_pointer(&self) -> bool {
         self.cmd_held && self.wants_link_keys()
+    }
+
+    /// The shape the mouse pointer should have now: the resize arrows on
+    /// the sidebar's divider and for the whole of a drag, a hand on a link
+    /// with ⌘ held, else the terminal's own.
+    pub fn pointer(&self) -> Pointer {
+        if self.sidebar_drag {
+            Pointer::Resize
+        } else if self.history_drag {
+            Pointer::ResizeRows
+        } else if self.sidebar_hover && self.sidebar_shown() {
+            Pointer::Resize
+        } else if self.history_hover && self.history_shown() {
+            Pointer::ResizeRows
+        } else if self.link_pointer() {
+            Pointer::Link
+        } else {
+            Pointer::Text
+        }
     }
 
     /// The link key mode was left: ⌘'s release can no longer be seen.
@@ -6613,10 +6784,11 @@ impl App {
             && ev.column > 0
             && ev.column < self.sidebar_cols().saturating_sub(1)
         {
-            let (agents_rect, history_rect) = ui::sidebar_areas_w(
+            let (agents_rect, history_rect) = ui::sidebar_areas_h(
                 self.terminal_size.0,
                 self.history_sessions.len(),
                 self.sidebar_cols(),
+                self.history_rows,
             );
             if ev.row >= agents_rect.y && ev.row < agents_rect.y + agents_rect.height {
                 if ev.row > agents_rect.y
@@ -6710,10 +6882,11 @@ impl App {
                     // over the Agents list a wheel scrolls the list when it
                     // overflows, else the selected session (a trackpad often
                     // rests there); History scrolls
-                    let (agents_rect, history_rect) = ui::sidebar_areas_w(
+                    let (agents_rect, history_rect) = ui::sidebar_areas_h(
                         self.terminal_size.0,
                         self.history_sessions.len(),
                         self.sidebar_cols(),
+                        self.history_rows,
                     );
                     if ev.row < history_rect.y
                         && self.scroll_agents_list(
@@ -6950,6 +7123,7 @@ impl App {
             Action::Quit => self.should_quit = true,
             Action::EnterConfirmQuit => self.mode = Mode::ConfirmQuit,
             Action::ResizeSidebar(by) => self.resize_sidebar(by),
+            Action::ResizeHistory(by) => self.resize_history(by),
             Action::ToggleSidebar => self.toggle_sidebar(),
             Action::MoveDown => {
                 self.selection = None;

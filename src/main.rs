@@ -24,8 +24,9 @@ static INPUT_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Set while the link key mode is pushed over the base one (the pointer
 /// rests on a link: `App::wants_link_keys`).
 static LINK_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Set while agent-mux has given the pointer a shape (OSC 22).
-static POINTER_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The shape agent-mux last gave the pointer (OSC 22), as
+/// `app::Pointer as u8`; 0 is the terminal's own.
+static POINTER_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The keyboard mode pushed while the pointer rests on a link: every key,
 /// modifiers alone included, as an escape code with its press and release,
@@ -50,7 +51,7 @@ fn set_pointer(shape: &str) {
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    if POINTER_SET.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    if POINTER_SET.swap(0, std::sync::atomic::Ordering::SeqCst) != 0 {
         set_pointer("text");
     }
     if LINK_KEYS.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -362,10 +363,10 @@ async fn main() -> Result<()> {
                     app.link_keys_left();
                 }
             }
-            let pointer = app.link_pointer();
-            if pointer != POINTER_SET.load(Ordering::SeqCst) {
-                set_pointer(if pointer { "pointer" } else { "text" });
-                POINTER_SET.store(pointer, Ordering::SeqCst);
+            let pointer = app.pointer();
+            if pointer as u8 != POINTER_SET.load(Ordering::SeqCst) {
+                set_pointer(pointer.shape());
+                POINTER_SET.store(pointer as u8, Ordering::SeqCst);
             }
         }
         if let Err(e) = terminal.draw(|f| ui::draw(f, &app, Instant::now())) {

@@ -151,9 +151,37 @@ pub fn sidebar_areas(total_height: u16, history_count: usize) -> (Rect, Rect) {
 
 /// [`sidebar_areas`] for a sidebar `width` columns wide.
 pub fn sidebar_areas_w(total_height: u16, history_count: usize, width: u16) -> (Rect, Rect) {
+    sidebar_areas_h(total_height, history_count, width, None)
+}
+
+/// The fewest rows History keeps when the operator sizes it (its two
+/// borders and one session), and the fewest it leaves the Agents list.
+pub const HISTORY_MIN: u16 = 3;
+pub const AGENTS_MIN: u16 = 5;
+
+/// The History height the operator chose, fitted to a sidebar `side_height`
+/// rows tall.
+pub fn clamp_history_rows(rows: u16, side_height: u16) -> u16 {
+    let max = side_height.saturating_sub(AGENTS_MIN).max(HISTORY_MIN);
+    rows.clamp(HISTORY_MIN, max).min(side_height)
+}
+
+/// [`sidebar_areas_w`] with the History height the operator chose
+/// (`chosen`, borders included); `None` is the automatic height.
+pub fn sidebar_areas_h(
+    total_height: u16,
+    history_count: usize,
+    width: u16,
+    chosen: Option<u16>,
+) -> (Rect, Rect) {
     let side_area = Rect::new(0, 0, width, total_height.saturating_sub(1));
-    let wanted = (history_count as u16 + 2).clamp(3, 6);
-    let history_rows = wanted.min(side_area.height / 3);
+    let history_rows = match chosen {
+        Some(rows) => clamp_history_rows(rows, side_area.height),
+        None => {
+            let wanted = (history_count as u16 + 2).clamp(3, 6);
+            wanted.min(side_area.height / 3)
+        }
+    };
     let [agents, history] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(history_rows)]).areas(side_area);
     (agents, history)
@@ -332,6 +360,39 @@ pub fn apply_search_highlight(
     }
 }
 
+/// The grip on the divider between the sidebar and the main pane: `◂▸` at
+/// mid height over the two borders, always there so the divider reads as
+/// something to drag. Under the pointer or during a drag both borders are
+/// lit over their whole height.
+fn draw_divider_grip(f: &mut Frame, body: Rect, side_w: u16, app: &App) {
+    let lit = app.sidebar_hover || app.sidebar_drag;
+    let style = if lit {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let (left, right) = (body.x + side_w - 1, body.x + side_w);
+    let buf = f.buffer_mut();
+    if lit && body.height > 2 {
+        // the borders' own cells, between the corners
+        for y in body.y + 1..body.y + body.height - 1 {
+            for x in [left, right] {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(style);
+                }
+            }
+        }
+    }
+    let mid = body.y + body.height / 2;
+    for (x, glyph) in [(left, "◂"), (right, "▸")] {
+        if let Some(cell) = buf.cell_mut((x, mid)) {
+            cell.set_symbol(glyph).set_style(style);
+        }
+    }
+}
+
 pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     let [body, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
     // the Trace Browser takes the whole screen unless asked for the sidebar
@@ -367,6 +428,10 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
             Layout::horizontal([Constraint::Length(side_w), Constraint::Min(0)]).areas(body);
         draw_sidebar(f, side, app, now);
         draw_main(f, main, app, now);
+    }
+
+    if app.sidebar_shown() && side_w > 0 && side_w < body.width {
+        draw_divider_grip(f, body, side_w, app);
     }
 
     match &app.mode {
@@ -435,10 +500,50 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &App, now: Instant) {
     // `area` is the body, without the status bar; `sidebar_areas` takes the
     // terminal height and leaves the bar out itself, as the mouse code
     // (`pane_size.0 + 3`) does, so drawing and clicks agree
-    let (agents_area, history_area) =
-        sidebar_areas_w(area.height + 1, app.history_sessions.len(), area.width);
+    let (agents_area, history_area) = sidebar_areas_h(
+        area.height + 1,
+        app.history_sessions.len(),
+        area.width,
+        app.history_rows,
+    );
     draw_agents_list(f, agents_area, app, now);
     draw_history_sidebar(f, history_area, app);
+    draw_history_grip(f, area, history_area, app);
+}
+
+/// The grip on the divider between the Agents list and History: `▴▾` near
+/// its right end, over the two borders. Under the pointer or during a drag
+/// both borders are lit over their whole width.
+fn draw_history_grip(f: &mut Frame, side: Rect, history: Rect, app: &App) {
+    if history.height == 0 || history.y <= side.y || side.width < 8 {
+        return;
+    }
+    let lit = app.history_hover || app.history_drag;
+    let style = if lit {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let (above, below) = (history.y - 1, history.y);
+    let buf = f.buffer_mut();
+    if lit {
+        // the borders' own cells; the title keeps its text
+        for x in side.x + 1..side.x + side.width - 1 {
+            for y in [above, below] {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(style);
+                }
+            }
+        }
+    }
+    let x = side.x + side.width - 4;
+    for (y, glyph) in [(above, "▴"), (below, "▾")] {
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(glyph).set_style(style);
+        }
+    }
 }
 
 /// The Agents list (`app::agents_list`): harnesses, scheduled agents,
